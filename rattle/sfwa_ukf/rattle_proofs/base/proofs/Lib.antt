@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod SfwaUkfTheorems
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.sfwa_ukf_base.crate.needs use lower_factor_base-loop-c-preserved-goal
+from native.List use length, lengths
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, at_set_same, at_set_other)
+
+pub mul_le_right_nat : (a b n : ℕ) → a ≤ b → a * n ≤ b * n
+mul_le_right_nat _ _ zero _ = omega
+mul_le_right_nat a b (suc n) le = omega (mul_le_right_nat a b n le)
+
+pub lower_tri_index_neq :
+    (n k c r col : ℕ) → k ≤ c → c < n → r < col → col < n
+    → k * n + c ≢ col * n + r
+lower_tri_index_neq n k c r col kc cn rc coln eq =
+    let cases : (k < col) ⊎ ((k ≡ col) ⊎ (col < k)) = omega in
+    elim cases [
+      | inl lt ↦
+          let h : (k + 1) * n ≤ col * n = mul_le_right_nat (k + 1) col n omega in
+          absurd (omega (h, cn, eq))
+      | inr rest ↦ elim rest [
+          | inl keq ↦
+              let h1 : k * n ≤ col * n = mul_le_right_nat k col n omega in
+              let h2 : col * n ≤ k * n = mul_le_right_nat col k n omega in
+              absurd (omega (h1, h2, kc, rc, eq))
+          | inr gt ↦
+              let h : (col + 1) * n ≤ k * n = mul_le_right_nat (col + 1) k n omega in
+              absurd (omega (h, rc, coln, eq))
+        ]
+    ]
+
+pub lower_factor_base-loop-c-preserved {𝓁} : lower_factor_base-loop-c-preserved-goal {𝓁}
+lower_factor_base-loop-c-preserved known =
+    ( omega
+    , omega
+    , grind only (known.loop-c.invariant.2, lengths)
+    , grind only (known.loop-c.invariant.3, lengths)
+    , λ r col r_lt_col col_lt_n.
+        let neq : col * known.args.n + r ≢ known.kn.result + known.loop-c.c =
+            λ eq. lower_tri_index_neq known.args.n known.loop-k.k known.loop-c.c r col
+                known.loop-c.invariant.0 known.loop-c-test.is r_lt_col col_lt_n
+                (omega (known.kn.is, eq)) in
+        at_set_other known.loop-c.factor (known.kn.result + known.loop-c.c) (col * known.args.n + r)
+            known.to_f64-factor.result neq
+        ∙ known.loop-c.invariant.4 r col r_lt_col col_lt_n
+    )

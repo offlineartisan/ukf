@@ -1,0 +1,246 @@
+from RattleGenerated.Prelude use Some, ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.sfwa_ukf_base.crate.given use
+    cross_correlation_base-given, lower_factor_base-given, rank_update_lower_base-given,
+    rk4_integrate12_base-given, sigma_point_root_base-given, ukf12_step_base-given,
+    whiten_base-given
+from Rattle.sfwa_ukf_base.specs use zero_f64
+from native.List use get_elem?, length
+from std.Path use ◌≡◌
+
+abbrev pub lower_factor_base {𝓁} : lower_factor_base-given {𝓁, _}
+lower_factor_base = record {
+  loop-copy_i = λ now.
+    (now.copy_i ≤ now.mn_len)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old);
+  loop-copy_i-measure = λ now. now.mn_len - now.copy_i;
+  loop-z_i = λ now.
+    (now.z_i ≤ now.nn_len)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((idx : ℕ) → idx < now.z_i → get_elem? now.factor.old idx ≡ Some zero_f64);
+  loop-z_i-measure = λ now. now.nn_len - now.z_i;
+  loop-k = λ now.
+    (now.k ≤ now.kmax)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-k-measure = λ now. now.kmax - now.k;
+  loop-r1 = λ now.
+    (now.k + 1 ≤ now.r1) × (now.r1 ≤ now.m)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-r1-measure = λ now. now.m - now.r1;
+  loop-r2 = λ now.
+    (now.k + 1 ≤ now.r2) × (now.r2 ≤ now.m)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-r2-measure = λ now. now.m - now.r2;
+  loop-r3 = λ now.
+    (now.k + 1 ≤ now.r3) × (now.r3 ≤ now.m)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-r3-measure = λ now. now.m - now.r3;
+  loop-j = λ now.
+    (now.k + 1 ≤ now.j) × (now.j ≤ now.n)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-j-measure = λ now. now.n - now.j;
+  loop-r4 = λ now.
+    (now.k ≤ now.r4) × (now.r4 ≤ now.m)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-r4-measure = λ now. now.m - now.r4;
+  loop-r5 = λ now.
+    (now.k ≤ now.r5) × (now.r5 ≤ now.m)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-r5-measure = λ now. now.m - now.r5;
+  loop-c = λ now.
+    (now.k ≤ now.c) × (now.c ≤ now.n)
+    × (length now.w ≡ 1024)
+    × (length now.factor.old ≡ length now.args.factor.old)
+    × ((r : ℕ) → (col : ℕ) → r < col → col < now.n → get_elem? now.factor.old (col * now.n + r) ≡ Some zero_f64);
+  loop-c-measure = λ now. now.n - now.c;
+}
+
+abbrev pub rank_update_lower_base {𝓁} : rank_update_lower_base-given {𝓁, _}
+rank_update_lower_base = record {
+  loop-wi = λ now. (now.wi ≤ now.nk) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-wi-measure = λ now. now.nk - now.wi;
+  loop-k = λ now. (now.k ≤ now.n) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-k-measure = λ now. now.n - now.k;
+  loop-i = λ now. (now.i ≤ now.kcols) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-i-measure = λ now. now.kcols - now.i;
+  loop-j1 = λ now. (now.k + 1 ≤ now.j1) × (now.j1 ≤ now.n) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-j1-measure = λ now. now.n - now.j1;
+  loop-hc = λ now. (now.hc ≤ now.k) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-hc-measure = λ now. now.k - now.hc;
+  loop-j2 = λ now. (now.k ≤ now.j2) × (now.j2 ≤ now.n) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-j2-measure = λ now. now.n - now.j2;
+  loop-j3 = λ now. (now.k + 1 ≤ now.j3) × (now.j3 ≤ now.n) × (length now.work ≡ 256) × (length now.factor.old ≡ length now.args.factor.old);
+  loop-j3-measure = λ now. now.n - now.j3;
+}
+
+abbrev pub cross_correlation_base {𝓁} : cross_correlation_base-given {𝓁, _}
+cross_correlation_base = record {
+  loop-c = λ now. (now.c ≤ now.m) × (length now.cross.old ≡ length now.args.cross.old);
+  loop-c-measure = λ now. now.m - now.c;
+  loop-r = λ now. (now.r ≤ now.n) × (length now.cross.old ≡ length now.args.cross.old);
+  loop-r-measure = λ now. now.n - now.r;
+  loop-k = λ now. (1 ≤ now.k) × (now.k ≤ now.nsig) × (length now.cross.old ≡ length now.args.cross.old);
+  loop-k-measure = λ now. now.nsig - now.k;
+}
+
+abbrev pub whiten_base {𝓁} : whiten_base-given {𝓁, _}
+whiten_base = record {
+  loop-f1 = λ now. (now.f1 ≤ now.mm) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-f1-measure = λ now. now.mm - now.f1;
+  loop-f2 = λ now. (now.f2 ≤ now.nm) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-f2-measure = λ now. now.nm - now.f2;
+  loop-f3 = λ now. (now.f3 ≤ now.m) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-f3-measure = λ now. now.m - now.f3;
+  loop-cp = λ now. (now.cp ≤ now.mm) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-cp-measure = λ now. now.mm - now.cp;
+  loop-rk = λ now. (now.rk ≤ now.m1) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-rk-measure = λ now. now.m1 - now.rk;
+  loop-rj = λ now. (now.rj ≤ now.rk) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-rj-measure = λ now. now.rk - now.rj;
+  loop-ri = λ now. (now.rk + 1 ≤ now.ri) × (now.ri ≤ now.m) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-ri-measure = λ now. now.m - now.ri;
+  loop-si = λ now. (now.si ≤ now.m) × (length now.root ≡ 256) × (length now.order ≡ 16) × (length now.row_scales ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-si-measure = λ now. now.m - now.si;
+  loop-sj = λ now. (now.sj ≤ now.si + 1) × (length now.root ≡ 256) × (length now.order ≡ 16) × (length now.row_scales ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-sj-measure = λ now. now.si + 1 - now.sj;
+  loop-ii = λ now. (1 ≤ now.ii) × (now.ii ≤ now.m) × (length now.root ≡ 256) × (length now.order ≡ 16) × (length now.row_scales ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-ii-measure = λ now. now.m - now.ii;
+  loop-jj = λ now. (now.jj ≤ now.ii) × (length now.root ≡ 256) × (length now.order ≡ 16) × (length now.row_scales ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-jj-measure = λ now. now.jj;
+  loop-pi = λ now. (now.pi ≤ now.m) × (length now.root ≡ 256) × (length now.order ≡ 16) × (length now.perm_root_t ≡ 256) × (length now.perm_cross ≡ 256) × (length now.perm_inn ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-pi-measure = λ now. now.m - now.pi;
+  loop-pj = λ now. (now.pj ≤ now.src + 1) × (length now.root ≡ 256) × (length now.perm_root_t ≡ 256) × (length now.perm_cross ≡ 256) × (length now.perm_inn ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-pj-measure = λ now. now.src + 1 - now.pj;
+  loop-pr = λ now. (now.pr ≤ now.n) × (length now.root ≡ 256) × (length now.perm_root_t ≡ 256) × (length now.perm_cross ≡ 256) × (length now.perm_inn ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-pr-measure = λ now. now.n - now.pr;
+  loop-f4 = λ now. (now.f4 ≤ now.mm) × (length now.root ≡ 256) × (length now.perm_cross ≡ 256) × (length now.perm_inn ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-f4-measure = λ now. now.mm - now.f4;
+  loop-pc = λ now. (now.pc ≤ now.nm) × (length now.root ≡ 256) × (length now.perm_cross ≡ 256) × (length now.perm_inn ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-pc-measure = λ now. now.nm - now.pc;
+  loop-pn = λ now. (now.pn ≤ now.m) × (length now.root ≡ 256) × (length now.perm_inn ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-pn-measure = λ now. now.m - now.pn;
+  loop-k = λ now. (now.k ≤ now.m) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-hj = λ now. (now.hj ≤ now.k) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-hj-measure = λ now. now.k - now.hj;
+  loop-r1 = λ now. (now.r1 ≤ now.n) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-r1-measure = λ now. now.n - now.r1;
+  loop-i1 = λ now. (now.k + 1 ≤ now.i1) × (now.i1 ≤ now.m) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-i1-measure = λ now. now.m - now.i1;
+  loop-r2 = λ now. (now.r2 ≤ now.n) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-r2-measure = λ now. now.n - now.r2;
+  loop-lc = λ now. (now.lc ≤ now.rest) × (length now.root ≡ 256) × (length now.later ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-lc-measure = λ now. now.rest - now.lc;
+  loop-lr = λ now. (now.lr ≤ now.rest) × (length now.root ≡ 256) × (length now.later ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-lr-measure = λ now. now.rest - now.lr;
+  loop-tr = λ now. (now.tr ≤ now.rest) × (length now.root ≡ 256) × (length now.later ≡ 256) × (length now.tail_col ≡ 16) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-tr-measure = λ now. now.rest - now.tr;
+  loop-lc2 = λ now. (now.lc2 ≤ now.rest) × (length now.root ≡ 256) × (length now.later ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-lc2-measure = λ now. now.rest - now.lc2;
+  loop-lr2 = λ now. (now.lr2 ≤ now.rest) × (length now.root ≡ 256) × (length now.later ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-lr2-measure = λ now. now.rest - now.lr2;
+  loop-r3 = λ now. (now.r3 ≤ now.n) × (length now.root ≡ 256) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-r3-measure = λ now. now.n - now.r3;
+  loop-f5 = λ now. (now.f5 ≤ now.nm) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-f5-measure = λ now. now.nm - now.f5;
+  loop-f6 = λ now. (now.f6 ≤ now.m) × (length now.cross.old ≡ length now.args.cross.old) × (length now.innovation.old ≡ length now.args.innovation.old);
+  loop-f6-measure = λ now. now.m - now.f6;
+}
+
+abbrev pub rk4_integrate12_base {𝓁} : rk4_integrate12_base-given {𝓁, _}
+rk4_integrate12_base = record {
+  loop-i1 = λ now. (now.i1 ≤ 12) × (length now.s1 ≡ 12);
+  loop-i1-measure = λ now. 12 - now.i1;
+  loop-i2 = λ now. (now.i2 ≤ 12) × (length now.s2 ≡ 12);
+  loop-i2-measure = λ now. 12 - now.i2;
+  loop-i3 = λ now. (now.i3 ≤ 12) × (length now.s3 ≡ 12);
+  loop-i3-measure = λ now. 12 - now.i3;
+  loop-i4 = λ now. (now.i4 ≤ 12) × (length now.out ≡ 12);
+  loop-i4-measure = λ now. 12 - now.i4;
+}
+
+abbrev pub sigma_point_root_base {𝓁} : sigma_point_root_base-given {𝓁, _}
+sigma_point_root_base = record {
+  loop-c = λ now. (now.c ≤ now.dim) × (length now.vecs ≡ 1024) × (length now.root_out.old ≡ length now.args.root_out.old);
+  loop-c-measure = λ now. now.dim - now.c;
+  loop-r = λ now. (1 ≤ now.r) × (now.r ≤ now.nsig) × (length now.vecs ≡ 1024) × (length now.root_out.old ≡ length now.args.root_out.old);
+  loop-r-measure = λ now. now.nsig - now.r;
+  loop-i = λ now. (now.i ≤ now.dim) × (length now.vecs ≡ 1024) × (length now.root_out.old ≡ length now.args.root_out.old);
+  loop-i-measure = λ now. now.dim - now.i;
+  loop-f = λ now. (now.f ≤ now.dd) × (length now.root_out.old ≡ length now.args.root_out.old);
+  loop-f-measure = λ now. now.dd - now.f;
+}
+
+abbrev pub ukf12_step_base {𝓁} : ukf12_step_base-given {𝓁, _}
+ukf12_step_base = record {
+  loop-s0 = λ now. (now.s0 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-s0-measure = λ now. 12 - now.s0;
+  loop-c1 = λ now. (now.c1 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-c1-measure = λ now. 12 - now.c1;
+  loop-r1 = λ now. (now.r1 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r1-measure = λ now. 12 - now.r1;
+  loop-k1 = λ now. (now.k1 ≤ 25) × (length now.sigma_pts ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-k1-measure = λ now. 25 - now.k1;
+  loop-ri = λ now. (now.ri ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.s ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-ri-measure = λ now. 12 - now.ri;
+  loop-ro = λ now. (now.ro ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-ro-measure = λ now. 12 - now.ro;
+  loop-r2 = λ now. (now.r2 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r2-measure = λ now. 12 - now.r2;
+  loop-k2 = λ now. (1 ≤ now.k2) × (now.k2 ≤ 25) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-k2-measure = λ now. 25 - now.k2;
+  loop-k3 = λ now. (now.k3 ≤ 25) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-k3-measure = λ now. 25 - now.k3;
+  loop-r3 = λ now. (now.r3 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r3-measure = λ now. 12 - now.r3;
+  loop-s1 = λ now. (now.s1 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-s1-measure = λ now. 12 - now.s1;
+  loop-c2 = λ now. (now.c2 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-c2-measure = λ now. 12 - now.c2;
+  loop-r4 = λ now. (now.r4 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r4-measure = λ now. 12 - now.r4;
+  loop-k4 = λ now. (now.k4 ≤ 25) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-k4-measure = λ now. 25 - now.k4;
+  loop-ri2 = λ now. (now.ri2 ≤ 12) × (length now.sigma_pts ≡ 300) × (length now.s ≡ 12) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-ri2-measure = λ now. 12 - now.ri2;
+  loop-mo = λ now. (now.mo ≤ 6) × (length now.sigma_pts ≡ 300) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-mo-measure = λ now. 6 - now.mo;
+  loop-r5 = λ now. (now.r5 ≤ 6) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.z_pred ≡ 6) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r5-measure = λ now. 6 - now.r5;
+  loop-k5 = λ now. (1 ≤ now.k5) × (now.k5 ≤ 25) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.z_pred ≡ 6) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-k5-measure = λ now. 25 - now.k5;
+  loop-k6 = λ now. (now.k6 ≤ 25) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.z_pred ≡ 6) × (length now.z_prime ≡ 150) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-k6-measure = λ now. 25 - now.k6;
+  loop-r6 = λ now. (now.r6 ≤ 6) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.meas_sig ≡ 150) × (length now.z_pred ≡ 6) × (length now.z_prime ≡ 150) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r6-measure = λ now. 6 - now.r6;
+  loop-r7 = λ now. (now.r7 ≤ 6) × (length now.pred_state ≡ 12) × (length now.w_prime ≡ 300) × (length now.pred_root ≡ 144) × (length now.z_pred ≡ 6) × (length now.z_prime ≡ 150) × (length now.innovation ≡ 6) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r7-measure = λ now. 6 - now.r7;
+  loop-r8 = λ now. (now.r8 ≤ 12) × (length now.pred_state ≡ 12) × (length now.pred_root ≡ 144) × (length now.cross ≡ 72) × (length now.innovation ≡ 6) × (length now.next_state ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-r8-measure = λ now. 12 - now.r8;
+  loop-c3 = λ now. (now.c3 ≤ 6) × (length now.pred_state ≡ 12) × (length now.pred_root ≡ 144) × (length now.cross ≡ 72) × (length now.innovation ≡ 6) × (length now.next_state ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-c3-measure = λ now. 6 - now.c3;
+  loop-fn_i = λ now. (now.fn_i ≤ 12) × (length now.pred_root ≡ 144) × (length now.next_state ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-fn_i-measure = λ now. 12 - now.fn_i;
+  loop-ws = λ now. (now.ws ≤ 12) × (length now.pred_root ≡ 144) × (length now.next_state ≡ 12) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-ws-measure = λ now. 12 - now.ws;
+  loop-wc = λ now. (now.wc ≤ 144) × (length now.pred_root ≡ 144) × (length now.state.old ≡ length now.args.state.old) × (length now.root_cov.old ≡ length now.args.root_cov.old);
+  loop-wc-measure = λ now. 144 - now.wc;
+}

@@ -1,0 +1,29 @@
+-- Exact IEEE-754 binary64 SIMD specifications for optimized SFWA Square-Root UKF kernels.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.dsp_core.specs use clane_f64, lane_f64
+pub from Rattle.sfwa_ukf_base.specs use zero_f64
+from RattleIeee.Arithmetic use add, mul, sub
+pub from RattleIeee.Float use Float, binary64, canonical_nan, canonicalize
+
+-- Householder dot accumulation step (non-FMA, exact 0 ULP): acc + v * w.
+abbrev pub hh_dot_step64 : Float → Float → Float → Float
+hh_dot_step64 acc v w = add binary64 acc (mul binary64 v w)
+
+-- Householder reflector update step (non-FMA, exact 0 ULP): w - scale * v.
+abbrev pub hh_sub_step64 : Float → Float → Float → Float
+hh_sub_step64 w scale v = sub binary64 w (mul binary64 scale v)
+
+-- Givens rotation components (non-FMA, exact 0 ULP).
+abbrev pub givens_f64 : Float → Float → Float → Float → Float
+givens_f64 c s f w = add binary64 (mul binary64 c f) (mul binary64 s w)
+
+abbrev pub givens_w64 : Float → Float → Float → Float → Float
+givens_w64 c s f w = sub binary64 (mul binary64 c w) (mul binary64 s f)
+
+-- Hyperbolic Cholesky downdate components (non-FMA, exact 0 ULP).
+abbrev pub hyp_nf64 : Float → Float → Float → Float → Float
+hyp_nf64 ic s f w = mul binary64 (sub binary64 f (mul binary64 s w)) ic
+
+abbrev pub hyp_nw64 : Float → Float → Float → Float → Float → Float
+hyp_nw64 c ic s f w = sub binary64 (mul binary64 c w) (mul binary64 s (hyp_nf64 ic s f w))

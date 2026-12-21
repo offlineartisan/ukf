@@ -1,0 +1,149 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for verified `sfwa_ukf` baseline and AVX2-optimized SR-UKF kernels.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_lower_factor_base(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    factor: &mut [f64],
+)
+    requires {
+        (1 ≤ m) × (m ≤ 64)
+        × (1 ≤ n) × (n ≤ 16)
+        × (m * n ≤ length a.now)
+        × (n * n ≤ length factor.old)
+    }
+    ensures { length factor.new ≡ length factor.old }
+{
+    sfwa_ukf_base::lower_factor_base(a, m, n, factor);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_rank_update_lower_base(
+    factor: &mut [f64],
+    n: usize,
+    vectors: &[f64],
+    kcols: usize,
+    weight: f64,
+) -> isize
+    requires {
+        (1 ≤ n) × (n ≤ 16)
+        × (1 ≤ kcols) × (kcols ≤ 16)
+        × (n * n ≤ length factor.old)
+        × (n * kcols ≤ length vectors.now)
+    }
+    ensures { length factor.new ≡ length factor.old }
+{
+    sfwa_ukf_base::rank_update_lower_base(factor, n, vectors, kcols, weight)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_whiten_base(
+    cross: &mut [f64],
+    n: usize,
+    innovation: &mut [f64],
+    m: usize,
+    innovation_root: &[f64],
+) -> u32
+    requires {
+        (1 ≤ n) × (n ≤ 16)
+        × (1 ≤ m) × (m ≤ 16)
+        × (n * m ≤ length cross.old)
+        × (m ≤ length innovation.old)
+        × (m * m ≤ length innovation_root.now)
+    }
+    ensures {
+        (length cross.new ≡ length cross.old)
+        × (length innovation.new ≡ length innovation.old)
+    }
+{
+    sfwa_ukf_base::whiten_base(cross, n, innovation, m, innovation_root)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_ukf12_step_base(
+    dt: f64,
+    z: &[f64],
+    state: &mut [f64],
+    root_cov: &mut [f64],
+    proc_noise_root: &[f64],
+    meas_noise_root: &[f64],
+) -> u32
+    requires {
+        (6 ≤ length z.now)
+        × (12 ≤ length state.old)
+        × (144 ≤ length root_cov.old)
+        × (144 ≤ length proc_noise_root.now)
+        × (36 ≤ length meas_noise_root.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length root_cov.new ≡ length root_cov.old)
+    }
+{
+    sfwa_ukf_base::ukf12_step_base(dt, z, state, root_cov, proc_noise_root, meas_noise_root)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_lower_factor_opt(
+    a: &[f64],
+    m: usize,
+    n: usize,
+    factor: &mut [f64],
+)
+    requires {
+        (1 ≤ m) × (m ≤ 64)
+        × (1 ≤ n) × (n ≤ 16)
+        × (m * n ≤ length a.now)
+        × (n * n ≤ length factor.old)
+    }
+    ensures { length factor.new ≡ length factor.old }
+{
+    sfwa_ukf_opt::lower_factor_opt(a, m, n, factor);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_rank_update_lower_opt(
+    factor: &mut [f64],
+    n: usize,
+    vectors: &[f64],
+    kcols: usize,
+    weight: f64,
+) -> isize
+    requires {
+        (1 ≤ n) × (n ≤ 16)
+        × (1 ≤ kcols) × (kcols ≤ 16)
+        × (n * n ≤ length factor.old)
+        × (n * kcols ≤ length vectors.now)
+    }
+    ensures { length factor.new ≡ length factor.old }
+{
+    sfwa_ukf_opt::rank_update_lower_opt(factor, n, vectors, kcols, weight)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sfwa_ukf_rattle_ukf12_step_opt(
+    dt: f64,
+    z: &[f64],
+    state: &mut [f64],
+    root_cov: &mut [f64],
+    proc_noise_root: &[f64],
+    meas_noise_root: &[f64],
+) -> u32
+    requires {
+        (6 ≤ length z.now)
+        × (12 ≤ length state.old)
+        × (144 ≤ length root_cov.old)
+        × (144 ≤ length proc_noise_root.now)
+        × (36 ≤ length meas_noise_root.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length root_cov.new ≡ length root_cov.old)
+    }
+{
+    sfwa_ukf_opt::ukf12_step_opt(dt, z, state, root_cov, proc_noise_root, meas_noise_root)
+}

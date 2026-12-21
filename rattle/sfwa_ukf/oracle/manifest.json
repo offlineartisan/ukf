@@ -1,0 +1,16 @@
+{
+  "slug": "sfwa_ukf",
+  "upstream_repo": "sfwa/ukf",
+  "upstream_commit": "3c3f2e4d358b51dd8d284e45e1d0daacf4a39c3b",
+  "compiler": "g++ 16.2.1 -std=c++17 -O2 -fno-fast-math -ffp-contract=off -DEIGEN_DONT_VECTORIZE -DUKF_DOUBLE_PRECISION",
+  "eigen_headers": "Eigen 3.4.90 (dsp_flow/tinympc/upstream/include/Eigen)",
+  "contract": "Regime B: IEEE-754 f64 parity (exact / <= 4 ULP on multi-step 200-step RK4 SR-UKF trajectory, 0 NaN/Inf, strictly lower-triangular positive-diagonal covariance roots)",
+  "fixtures": [
+    { "name": "qr_37x12", "dims": [37, 12], "input": "inputs/qr_37x12.bin", "golden": "golden/qr_37x12_L.bin" },
+    { "name": "qr_49x16", "dims": [49, 16], "input": "inputs/qr_49x16.bin", "golden": "golden/qr_49x16_L.bin" },
+    { "name": "rank_up_12x12", "dims": [12, 6], "weight": 1.0, "input": "inputs/rank_v_12x6.bin", "golden": "golden/rank_up_12x12.bin" },
+    { "name": "rank_down_12x12", "dims": [12, 6], "weight": -1.0, "input": "inputs/rank_v_12x6.bin", "golden": "golden/rank_down_12x12.bin" },
+    { "name": "ukf12_200steps", "state_dim": 12, "meas_dim": 6, "steps": 200, "dt": 0.02, "input": "inputs/ukf12_meas_200x6.bin", "goldens": ["golden/ukf12_traj_200x12.bin", "golden/ukf12_final_root_12x12.bin"] },
+    { "name": "edge_zero_qr_12x12", "dims": [12, 12], "golden": "golden/edge_zero_qr_12x12.bin" }
+  ]
+}

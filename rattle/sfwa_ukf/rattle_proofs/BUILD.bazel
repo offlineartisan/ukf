@@ -1,0 +1,29 @@
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+rattle_library(
+    name = "sfwa_ukf_bridge",
+    deps = [
+        "//sfwa_ukf/base:sfwa_ukf_base",
+        "//sfwa_ukf/opt:sfwa_ukf_opt",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(name = "exports", crate = ":sfwa_ukf_bridge")
+
+cc_binary(
+    name = "image",
+    linkshared = True,
+    linkopts = ["-fuse-ld=bfd"],
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "libsfwa_ukf_rattle.so",
+    crate = ":sfwa_ukf_bridge",
+    image = ":image",
+    o3 = True,
+    whole_program = True,
+)

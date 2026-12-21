@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="/home/offlineartisan/.t3/worktrees/rattle/rattle-native-3bb53374c6fa6507"
+APP="$ROOT/dsp_flow/sfwa_ukf/gedk_app"
+PROTO="$ROOT/prototypes"
+SO="$PROTO/bazel-bin/sfwa_ukf/libsfwa_ukf_rattle.so"
+
+echo "=== 1. Forbidden-token check (prototypes/sfwa_ukf/ and prototypes/dsp_core/) ==="
+if grep -rnEi '\b(axiom|postulate|sorry|admit|unproved)\b|proved\s*=\s*False' "$PROTO/sfwa_ukf/"; then
+    echo "FAIL: forbidden proof token found in prototypes/sfwa_ukf/" >&2
+    exit 1
+fi
+if grep -rnE '^\s*(pub\s+)?(axiom|postulate)\b|\b(sorry|admit|unproved)\b|proved\s*=\s*False' "$PROTO/dsp_core/"; then
+    echo "FAIL: forbidden proof token found in prototypes/dsp_core/" >&2
+    exit 1
+fi
+echo "OK: 0 forbidden tokens"
+
+echo "=== 2. dup_scan.py check (0 duplicates against dsp_core) ==="
+if python3 "$ROOT/docs/dsp/tools/dup_scan.py" --min 2 | grep -q 'sfwa_ukf'; then
+    echo "FAIL: sfwa_ukf duplicate detected by dup_scan.py" >&2
+    python3 "$ROOT/docs/dsp/tools/dup_scan.py" --min 2 | grep 'sfwa_ukf' >&2
+    exit 1
+fi
+echo "OK: 0 dup_scan hits for sfwa_ukf"
+
+echo "=== 3. Bazel proofs & tests (--nocache_test_results) ==="
+(cd "$PROTO" && bazel test //sfwa_ukf/... //dsp_core/... --nocache_test_results && bazel build //sfwa_ukf:sfwa_ukf_bridge //sfwa_ukf:libsfwa_ukf_rattle.so)
+
+echo "=== 4. objdump audit (0 ud2 and real %ymm AVX2 in hot opt kernels) ==="
+for fn in \
+    "sfwa_ukf_opt::lower_factor_opt" \
+    "sfwa_ukf_opt::lower_factor_rm12_opt" \
+    "sfwa_ukf_opt::lower_factor_rm16_opt" \
+    "sfwa_ukf_opt::lower_factor_rm6_opt" \
+    "sfwa_ukf_opt::rank_update_lower_opt" \
+    "sfwa_ukf_opt::chol12_lower_opt" \
+    "sfwa_ukf_opt::ukf12_step_opt"; do
+    stats=$(objdump -d "$SO" | awk "/<$fn>:/,/^$/" | awk 'BEGIN{u=0;y=0} /ud2/{u++} /%ymm/{y++} END{printf "%d %d", u, y}')
+    ud2=$(echo "$stats" | awk '{print $1}')
+    ymm=$(echo "$stats" | awk '{print $2}')
+    echo "  $fn: ud2=$ud2 ymm=$ymm"
+    if [ "$ud2" -ne 0 ] || [ "$ymm" -eq 0 ]; then
+        echo "FAIL: objdump audit failed for $fn (ud2=$ud2 ymm=$ymm)" >&2
+        exit 1
+    fi
+done
+echo "OK: 0 ud2 traps and AVX2 %ymm verified"
+
+echo "=== 5. Zero-unsafe check in pure-Rust backport (src/dsp.rs) ==="
+if grep -n '\bunsafe\b' "$APP/src/dsp.rs"; then
+    echo "FAIL: unsafe found in src/dsp.rs" >&2
+    exit 1
+fi
+echo "OK: 0 unsafe in src/dsp.rs"
+
+echo "=== 6. Default zero-Rattle offline pure-Rust tests ==="
+(cd "$APP" && cargo test --offline --release)
+
+echo "=== 7. Rattle-enabled parity across all SFWA_UKF_RATTLE modes ==="
+for mode in rust base opt all; do
+    echo "--- SFWA_UKF_RATTLE=$mode ---"
+    (cd "$APP" && SFWA_UKF_RATTLE="$mode" cargo test --offline --release --features rattle)
+done
+
+echo "=== 8. Snapshot & 3-way benchmark artifacts check ==="
+test -f "$APP/orig_snapshot/dsp.rs"
+test -x "$ROOT/dsp_flow/sfwa_ukf/bench/run_3way.py"
+test -s "$ROOT/dsp_flow/sfwa_ukf/bench/timings.csv"
+test -s "$ROOT/dsp_flow/sfwa_ukf/bench/run.json"
+
+echo "=== ALL SFWA_UKF CHECKS PASSED ==="

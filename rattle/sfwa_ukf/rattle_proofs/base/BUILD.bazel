@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "sfwa_ukf_base",
+    deps = ["@rattle//library/std"],
+    visibility = ["//sfwa_ukf:__subpackages__"],
+)
+
+rattle_test(
+    name = "sfwa_ukf_base_test",
+    size = "small",
+    crate = ":sfwa_ukf_base",
+)

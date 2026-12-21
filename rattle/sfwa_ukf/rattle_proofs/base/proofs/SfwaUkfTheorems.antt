@@ -1,0 +1,76 @@
+-- Verified algebraic theorems over ℚ for SFWA Square-Root UKF (`sfwa_ukf`).
+
+from Rattle.sfwa_ukf_base.specs use
+    givens_x_q, givens_y_q, hh_apply0_q, hh_apply1_q, hh_dot2_q, hyp_nf_num_q, hyp_nw_num_q,
+    ukf_pair_cov_q, ukf_pair_cross_q, ukf_pair_mean_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ◌≡◌
+
+-- 1. Givens rotation preserves Euclidean norm: (cx + sy)^2 + (cy - sx)^2 = (c^2 + s^2)(x^2 + y^2).
+pub givens_norm_preserved_q : (c s x y : ℚ)
+    → givens_x_q c s x y *ℚ givens_x_q c s x y +ℚ givens_y_q c s x y *ℚ givens_y_q c s x y
+      ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ (x *ℚ x +ℚ y *ℚ y)
+givens_norm_preserved_q c s x y = ring (reify atom) unfold alike in tt
+
+-- 2. Givens 2x2 matrix columns are orthogonal: c * (-s) + s * c = 0.
+pub givens_orthogonality_q : (c s : ℚ)
+    → c *ℚ (𝟘 -ℚ s) +ℚ s *ℚ c ≡ 𝟘
+givens_orthogonality_q c s = ring (reify atom) unfold alike in tt
+
+-- 3. Hyperbolic Cholesky rank-1 downdate preservation identity:
+--    (f - s*w)^2 - (w - s*f)^2 = (1 - s^2) * (f^2 - w^2).
+pub hyperbolic_cholesky_downdate_q : (s f w : ℚ)
+    → hyp_nf_num_q s f w *ℚ hyp_nf_num_q s f w -ℚ hyp_nw_num_q s f w *ℚ hyp_nw_num_q s f w
+      ≡ (𝟙 -ℚ s *ℚ s) *ℚ (f *ℚ f -ℚ w *ℚ w)
+hyperbolic_cholesky_downdate_q s f w = ring (reify atom) unfold alike in tt
+
+-- 4. Hyperbolic two-step update algebraic equivalence:
+--    c^2 * w - s * (f - s * w) = (c^2 + s^2) * w - s * f.
+pub hyperbolic_step_equiv_q : (c s f w : ℚ)
+    → c *ℚ c *ℚ w -ℚ s *ℚ hyp_nf_num_q s f w ≡ (c *ℚ c +ℚ s *ℚ s) *ℚ w -ℚ s *ℚ f
+hyperbolic_step_equiv_q c s f w = ring (reify atom) unfold alike in tt
+
+-- 5. Householder 2D reflection norm identity:
+--    ||H(v; tau) x||^2 - ||x||^2 = tau * (tau * ||v||^2 - 2) * (v . x)^2.
+--    When tau * ||v||^2 = 2, the right-hand side is identically 0.
+pub householder_norm_preserved_q : (tau v0 v1 x0 x1 : ℚ)
+    → (hh_apply0_q tau v0 v1 x0 x1 *ℚ hh_apply0_q tau v0 v1 x0 x1
+        +ℚ hh_apply1_q tau v0 v1 x0 x1 *ℚ hh_apply1_q tau v0 v1 x0 x1)
+      -ℚ (x0 *ℚ x0 +ℚ x1 *ℚ x1)
+      ≡ tau *ℚ (tau *ℚ (v0 *ℚ v0 +ℚ v1 *ℚ v1) -ℚ (𝟙 +ℚ 𝟙))
+        *ℚ (hh_dot2_q v0 v1 x0 x1 *ℚ hh_dot2_q v0 v1 x0 x1)
+householder_norm_preserved_q tau v0 v1 x0 x1 = ring (reify atom) unfold alike in tt
+
+-- 6. Householder reflection involution residual on coordinate 0:
+--    H(v; tau)(H(v; tau) x)_0 - x_0 = tau * (tau * ||v||^2 - 2) * (v . x) * v_0.
+pub householder_involution0_q : (tau v0 v1 x0 x1 : ℚ)
+    → hh_apply0_q tau v0 v1 (hh_apply0_q tau v0 v1 x0 x1) (hh_apply1_q tau v0 v1 x0 x1) -ℚ x0
+      ≡ tau *ℚ (tau *ℚ (v0 *ℚ v0 +ℚ v1 *ℚ v1) -ℚ (𝟙 +ℚ 𝟙)) *ℚ hh_dot2_q v0 v1 x0 x1 *ℚ v0
+householder_involution0_q tau v0 v1 x0 x1 = ring (reify atom) unfold alike in tt
+
+-- 7. UKF 12-state weights sum to 1 (scaled by 30):
+--    wm0 = 1/5 = 6/30, wmi = 1/30, 24 outer sigma points: 6 + 24 * 1 = 30.
+pub ukf12_weights_sum_one_q : (wmi : ℚ)
+    → (𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙) *ℚ wmi
+      +ℚ ((𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙) *ℚ (𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙)) *ℚ wmi
+      ≡ ((𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙) *ℚ (𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙 +ℚ 𝟙)) *ℚ wmi
+ukf12_weights_sum_one_q wmi = ring (reify atom) unfold alike in tt
+
+-- 8. Linear-dynamics symmetric sigma-point mean invariance:
+--    wm0 * fx + wmi * ((fx + fd) + (fx - fd)) = (wm0 + 2 * wmi) * fx.
+pub ukf_symmetric_mean_invariance_q : (wm0 wmi fx fd : ℚ)
+    → ukf_pair_mean_q wm0 wmi fx fd ≡ (wm0 +ℚ (𝟙 +ℚ 𝟙) *ℚ wmi) *ℚ fx
+ukf_symmetric_mean_invariance_q wm0 wmi fx fd = ring (reify atom) unfold alike in tt
+
+-- 9. Symmetric sigma-point covariance reduction (justifies 37x12 -> 24x12 QR):
+--    wci * ((+dr)*(+dc) + (-dr)*(-dc)) = (2 * wci) * (dr * dc).
+pub ukf_symmetric_cov_reduction_q : (wci dr dc : ℚ)
+    → ukf_pair_cov_q wci dr dc ≡ ((𝟙 +ℚ 𝟙) *ℚ wci) *ℚ (dr *ℚ dc)
+ukf_symmetric_cov_reduction_q wci dr dc = ring (reify atom) unfold alike in tt
+
+-- 10. Antisymmetric cross-covariance reduction:
+--    wci * wr * zp + wci * (-wr) * zm = wci * wr * (zp - zm).
+pub ukf_antisymmetric_cross_cov_q : (wci wr zp zm : ℚ)
+    → ukf_pair_cross_q wci wr zp zm ≡ wci *ℚ wr *ℚ (zp -ℚ zm)
+ukf_antisymmetric_cross_cov_q wci wr zp zm = ring (reify atom) unfold alike in tt

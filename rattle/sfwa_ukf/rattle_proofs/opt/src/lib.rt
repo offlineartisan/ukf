@@ -1,0 +1,1632 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized AVX2 `f64x4` SIMD kernels for SFWA Square-Root UKF (`sfwa_ukf`).
+//! - `lower_factor_opt`: row-major panel `f64x4` Householder QR (`0 ULP` exact, proved `lower_tri`).
+//! - `rank_update_lower_opt`: lazy-check `f64x4` Givens / hyperbolic Cholesky rank-k update (`0 ULP`).
+//! - `ukf12_step_opt`: zero-allocation AVX2 `f64x4` SR-UKF step with exact linear RK4 transition
+//!   operator, 24x12 symmetric covariance QR, 4-wide `meas_model6_x4`, antisymmetric `f64x4`
+//!   cross-correlation, and `f64x4` whitening + hyperbolic downdate.
+
+use core::num::MaybeNan;
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+ghost { from native.List use get_elem? };
+
+type Num = MaybeNan<f64>;
+
+const TOL_QR: f64 = f64::MIN_POSITIVE;
+const TOL_RANK: f64 = 16.0 * f64::EPSILON;
+const TOL_WHITEN: f64 = 1.4901161193847656e-8; // 2^-26 exact
+const SCALED_DIM: f64 = 15.0;
+const SIGMA_WM0: f64 = 0.2;
+const SIGMA_WC0: f64 = 0.2;
+const SIGMA_WMI: f64 = 0.03333333333333333; // exact IEEE-754 1.0 / 30.0
+const SIGMA_WCI: f64 = 0.03333333333333333;
+
+#[inline(always)]
+fn mn(x: f64) -> Num {
+    MaybeNan::<f64>::new(x)
+}
+
+#[inline(always)]
+fn to_f64(x: Num) -> f64 {
+    f64::from_bits(x.to_bits())
+}
+
+#[inline(always)]
+fn load4(s: &[f64], off: usize) -> f64x4
+    requires { off + 4 ≤ length s.now }
+{
+    unsafe { f64x4::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store4(s: &mut [f64], off: usize, v: f64x4)
+    requires { off + 4 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+// ============================================================================
+// Proved lane-exact f64x4 SIMD primitives (0 ULP vs scalar)
+// ============================================================================
+
+#[inline(always)]
+pub fn hh_dot_step_f64x4(acc: f64x4, v: f64x4, w: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.hh_dot_step64 (specs.lane_f64 acc l) (specs.lane_f64 v l) (specs.lane_f64 w l)
+    }
+{
+    let prod = v * w;
+    acc + prod
+}
+
+#[inline(always)]
+pub fn hh_sub_step_f64x4(w: f64x4, scale: f64x4, v: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.hh_sub_step64 (specs.lane_f64 w l) (specs.lane_f64 scale l) (specs.lane_f64 v l)
+    }
+{
+    let prod = scale * v;
+    w - prod
+}
+
+#[inline(always)]
+pub fn givens_step_f64x4(c: f64x4, s: f64x4, f: f64x4, w: f64x4) -> (f64x4, f64x4)
+    ensures {
+        (l : ℕ) → l < 4 →
+            (specs.clane_f64 result.0 l
+                ≡ specs.givens_f64 (specs.lane_f64 c l) (specs.lane_f64 s l) (specs.lane_f64 f l) (specs.lane_f64 w l))
+            × (specs.clane_f64 result.1 l
+                ≡ specs.givens_w64 (specs.lane_f64 c l) (specs.lane_f64 s l) (specs.lane_f64 f l) (specs.lane_f64 w l))
+    }
+{
+    let cf = c * f;
+    let sw = s * w;
+    let nf = cf + sw;
+    let cw = c * w;
+    let sf = s * f;
+    let nw = cw - sf;
+    (nf, nw)
+}
+
+#[inline(always)]
+pub fn hyp_step_f64x4(c: f64x4, ic: f64x4, s: f64x4, f: f64x4, w: f64x4) -> (f64x4, f64x4)
+    ensures {
+        (l : ℕ) → l < 4 →
+            (specs.clane_f64 result.0 l
+                ≡ specs.hyp_nf64 (specs.lane_f64 ic l) (specs.lane_f64 s l) (specs.lane_f64 f l) (specs.lane_f64 w l))
+            × (specs.clane_f64 result.1 l
+                ≡ specs.hyp_nw64 (specs.lane_f64 c l) (specs.lane_f64 ic l) (specs.lane_f64 s l) (specs.lane_f64 f l) (specs.lane_f64 w l))
+    }
+{
+    let sw = s * w;
+    let diff = f - sw;
+    let nf = diff * ic;
+    let cw = c * w;
+    let snf = s * nf;
+    let nw = cw - snf;
+    (nf, nw)
+}
+
+// ============================================================================
+// Row-major AVX2 f64x4 Householder QR kernels (0 ULP exact, proved lower_tri)
+// ============================================================================
+
+/// In-place row-major `m x 12` AVX2 `f64x4` Householder QR -> col-major `12 x 12` lower factor.
+#[inline(never)]
+pub fn lower_factor_rm12_opt(rm: &mut [f64], m: usize, factor: &mut [f64])
+    requires {
+        (1 ≤ m) × (m ≤ 64)
+        × (m * 12 ≤ length rm.old)
+        × (144 ≤ length factor.old)
+    }
+    ensures len {
+        (length rm.new ≡ length rm.old)
+        × (length factor.new ≡ length factor.old)
+    }
+    ensures lower_tri {
+        (r : ℕ) → (col : ℕ) → r < col → col < 12
+            → get_elem? factor.new (col * 12 + r) ≡ Some specs.zero_f64
+    }
+{
+    let mut zi: usize = 0;
+    while zi < 144 {
+        factor[zi] = 0.0;
+        zi += 1;
+    }
+
+    let kmax = if m < 12 { m } else { 12 };
+    let mut vk: [f64; 64] = [0.0; 64];
+    let mut k: usize = 0;
+    while k < kmax {
+        let c0 = mn(rm[k * 12 + k]);
+        let mut tail_sq = mn(0.0);
+        let mut r1: usize = k + 1;
+        while r1 < m {
+            let v = rm[r1 * 12 + k];
+            vk[r1] = v;
+            let vn = mn(v);
+            tail_sq = tail_sq + vn * vn;
+            r1 += 1;
+        }
+        let pivot_f: f64;
+        if to_f64(tail_sq) <= TOL_QR {
+            pivot_f = to_f64(c0);
+        } else {
+            let mut beta = (c0 * c0 + tail_sq).sqrt();
+            if to_f64(c0) >= 0.0 {
+                beta = -beta;
+            }
+            let denom = c0 - beta;
+            let denom_v = f64x4::splat(to_f64(denom));
+            let mut r2: usize = k + 1;
+            while r2 + 4 <= m {
+                let vv = load4(&vk, r2);
+                store4(&mut vk, r2, vv / denom_v);
+                r2 += 4;
+            }
+            let mut r2t: usize = r2;
+            while r2t < m {
+                vk[r2t] = to_f64(mn(vk[r2t]) / denom);
+                r2t += 1;
+            }
+            let tau_f = to_f64((beta - c0) / beta);
+            let tau_v = f64x4::splat(tau_f);
+            pivot_f = to_f64(beta);
+            vk[k] = 1.0;
+
+            if k < 4 {
+                let mut d0 = f64x4::splat(0.0);
+                let mut d1 = f64x4::splat(0.0);
+                let mut d2 = f64x4::splat(0.0);
+                let mut r3: usize = k;
+                while r3 < m {
+                    let vr = f64x4::splat(vk[r3]);
+                    let base = r3 * 12;
+                    d0 = hh_dot_step_f64x4(d0, vr, load4(rm, base));
+                    d1 = hh_dot_step_f64x4(d1, vr, load4(rm, base + 4));
+                    d2 = hh_dot_step_f64x4(d2, vr, load4(rm, base + 8));
+                    r3 += 1;
+                }
+                let s0 = tau_v * d0;
+                let s1 = tau_v * d1;
+                let s2 = tau_v * d2;
+                let mut r4: usize = k;
+                while r4 < m {
+                    let vr = f64x4::splat(vk[r4]);
+                    let base = r4 * 12;
+                    let w0 = hh_sub_step_f64x4(load4(rm, base), s0, vr);
+                    let w1 = hh_sub_step_f64x4(load4(rm, base + 4), s1, vr);
+                    let w2 = hh_sub_step_f64x4(load4(rm, base + 8), s2, vr);
+                    store4(rm, base, w0);
+                    store4(rm, base + 4, w1);
+                    store4(rm, base + 8, w2);
+                    r4 += 1;
+                }
+            } else if k < 8 {
+                let mut d1 = f64x4::splat(0.0);
+                let mut d2 = f64x4::splat(0.0);
+                let mut r5: usize = k;
+                while r5 < m {
+                    let vr = f64x4::splat(vk[r5]);
+                    let base = r5 * 12;
+                    d1 = hh_dot_step_f64x4(d1, vr, load4(rm, base + 4));
+                    d2 = hh_dot_step_f64x4(d2, vr, load4(rm, base + 8));
+                    r5 += 1;
+                }
+                let s1 = tau_v * d1;
+                let s2 = tau_v * d2;
+                let mut r6: usize = k;
+                while r6 < m {
+                    let vr = f64x4::splat(vk[r6]);
+                    let base = r6 * 12;
+                    let w1 = hh_sub_step_f64x4(load4(rm, base + 4), s1, vr);
+                    let w2 = hh_sub_step_f64x4(load4(rm, base + 8), s2, vr);
+                    store4(rm, base + 4, w1);
+                    store4(rm, base + 8, w2);
+                    r6 += 1;
+                }
+            } else {
+                let mut d2 = f64x4::splat(0.0);
+                let mut r7: usize = k;
+                while r7 < m {
+                    let vr = f64x4::splat(vk[r7]);
+                    let base = r7 * 12;
+                    d2 = hh_dot_step_f64x4(d2, vr, load4(rm, base + 8));
+                    r7 += 1;
+                }
+                let s2 = tau_v * d2;
+                let mut r8: usize = k;
+                while r8 < m {
+                    let vr = f64x4::splat(vk[r8]);
+                    let base = r8 * 12;
+                    let w2 = hh_sub_step_f64x4(load4(rm, base + 8), s2, vr);
+                    store4(rm, base + 8, w2);
+                    r8 += 1;
+                }
+            }
+        }
+
+        let sign = if pivot_f < 0.0 { mn(-1.0) } else { mn(1.0) };
+        let kn = k * 12;
+        factor[kn + k] = to_f64(sign * mn(pivot_f));
+        let mut c: usize = k + 1;
+        while c < 12 {
+            factor[kn + c] = to_f64(sign * mn(rm[kn + c]));
+            c += 1;
+        }
+        k += 1;
+    }
+}
+
+/// In-place row-major `m x 16` AVX2 `f64x4` Householder QR -> col-major `16 x 16` lower factor.
+#[inline(never)]
+pub fn lower_factor_rm16_opt(rm: &mut [f64], m: usize, factor: &mut [f64])
+    requires {
+        (1 ≤ m) × (m ≤ 64)
+        × (m * 16 ≤ length rm.old)
+        × (256 ≤ length factor.old)
+    }
+    ensures len {
+        (length rm.new ≡ length rm.old)
+        × (length factor.new ≡ length factor.old)
+    }
+    ensures lower_tri {
+        (r : ℕ) → (col : ℕ) → r < col → col < 16
+            → get_elem? factor.new (col * 16 + r) ≡ Some specs.zero_f64
+    }
+{
+    let mut zi: usize = 0;
+    while zi < 256 {
+        factor[zi] = 0.0;
+        zi += 1;
+    }
+
+    let kmax = if m < 16 { m } else { 16 };
+    let mut vk: [f64; 64] = [0.0; 64];
+    let mut k: usize = 0;
+    while k < kmax {
+        let c0 = mn(rm[k * 16 + k]);
+        let mut tail_sq = mn(0.0);
+        let mut r1: usize = k + 1;
+        while r1 < m {
+            let v = rm[r1 * 16 + k];
+            vk[r1] = v;
+            let vn = mn(v);
+            tail_sq = tail_sq + vn * vn;
+            r1 += 1;
+        }
+        let pivot_f: f64;
+        if to_f64(tail_sq) <= TOL_QR {
+            pivot_f = to_f64(c0);
+        } else {
+            let mut beta = (c0 * c0 + tail_sq).sqrt();
+            if to_f64(c0) >= 0.0 {
+                beta = -beta;
+            }
+            let denom = c0 - beta;
+            let denom_v = f64x4::splat(to_f64(denom));
+            let mut r2: usize = k + 1;
+            while r2 + 4 <= m {
+                let vv = load4(&vk, r2);
+                store4(&mut vk, r2, vv / denom_v);
+                r2 += 4;
+            }
+            let mut r2t: usize = r2;
+            while r2t < m {
+                vk[r2t] = to_f64(mn(vk[r2t]) / denom);
+                r2t += 1;
+            }
+            let tau_f = to_f64((beta - c0) / beta);
+            let tau_v = f64x4::splat(tau_f);
+            pivot_f = to_f64(beta);
+            vk[k] = 1.0;
+
+            if k < 4 {
+                let mut d0 = f64x4::splat(0.0);
+                let mut d1 = f64x4::splat(0.0);
+                let mut d2 = f64x4::splat(0.0);
+                let mut d3 = f64x4::splat(0.0);
+                let mut r3: usize = k;
+                while r3 < m {
+                    let vr = f64x4::splat(vk[r3]);
+                    let base = r3 * 16;
+                    d0 = hh_dot_step_f64x4(d0, vr, load4(rm, base));
+                    d1 = hh_dot_step_f64x4(d1, vr, load4(rm, base + 4));
+                    d2 = hh_dot_step_f64x4(d2, vr, load4(rm, base + 8));
+                    d3 = hh_dot_step_f64x4(d3, vr, load4(rm, base + 12));
+                    r3 += 1;
+                }
+                let s0 = tau_v * d0;
+                let s1 = tau_v * d1;
+                let s2 = tau_v * d2;
+                let s3 = tau_v * d3;
+                let mut r4: usize = k;
+                while r4 < m {
+                    let vr = f64x4::splat(vk[r4]);
+                    let base = r4 * 16;
+                    let w0 = hh_sub_step_f64x4(load4(rm, base), s0, vr);
+                    let w1 = hh_sub_step_f64x4(load4(rm, base + 4), s1, vr);
+                    let w2 = hh_sub_step_f64x4(load4(rm, base + 8), s2, vr);
+                    let w3 = hh_sub_step_f64x4(load4(rm, base + 12), s3, vr);
+                    store4(rm, base, w0);
+                    store4(rm, base + 4, w1);
+                    store4(rm, base + 8, w2);
+                    store4(rm, base + 12, w3);
+                    r4 += 1;
+                }
+            } else if k < 8 {
+                let mut d1 = f64x4::splat(0.0);
+                let mut d2 = f64x4::splat(0.0);
+                let mut d3 = f64x4::splat(0.0);
+                let mut r5: usize = k;
+                while r5 < m {
+                    let vr = f64x4::splat(vk[r5]);
+                    let base = r5 * 16;
+                    d1 = hh_dot_step_f64x4(d1, vr, load4(rm, base + 4));
+                    d2 = hh_dot_step_f64x4(d2, vr, load4(rm, base + 8));
+                    d3 = hh_dot_step_f64x4(d3, vr, load4(rm, base + 12));
+                    r5 += 1;
+                }
+                let s1 = tau_v * d1;
+                let s2 = tau_v * d2;
+                let s3 = tau_v * d3;
+                let mut r6: usize = k;
+                while r6 < m {
+                    let vr = f64x4::splat(vk[r6]);
+                    let base = r6 * 16;
+                    let w1 = hh_sub_step_f64x4(load4(rm, base + 4), s1, vr);
+                    let w2 = hh_sub_step_f64x4(load4(rm, base + 8), s2, vr);
+                    let w3 = hh_sub_step_f64x4(load4(rm, base + 12), s3, vr);
+                    store4(rm, base + 4, w1);
+                    store4(rm, base + 8, w2);
+                    store4(rm, base + 12, w3);
+                    r6 += 1;
+                }
+            } else if k < 12 {
+                let mut d2 = f64x4::splat(0.0);
+                let mut d3 = f64x4::splat(0.0);
+                let mut r7: usize = k;
+                while r7 < m {
+                    let vr = f64x4::splat(vk[r7]);
+                    let base = r7 * 16;
+                    d2 = hh_dot_step_f64x4(d2, vr, load4(rm, base + 8));
+                    d3 = hh_dot_step_f64x4(d3, vr, load4(rm, base + 12));
+                    r7 += 1;
+                }
+                let s2 = tau_v * d2;
+                let s3 = tau_v * d3;
+                let mut r8: usize = k;
+                while r8 < m {
+                    let vr = f64x4::splat(vk[r8]);
+                    let base = r8 * 16;
+                    let w2 = hh_sub_step_f64x4(load4(rm, base + 8), s2, vr);
+                    let w3 = hh_sub_step_f64x4(load4(rm, base + 12), s3, vr);
+                    store4(rm, base + 8, w2);
+                    store4(rm, base + 12, w3);
+                    r8 += 1;
+                }
+            } else {
+                let mut d3 = f64x4::splat(0.0);
+                let mut r9: usize = k;
+                while r9 < m {
+                    let vr = f64x4::splat(vk[r9]);
+                    let base = r9 * 16;
+                    d3 = hh_dot_step_f64x4(d3, vr, load4(rm, base + 12));
+                    r9 += 1;
+                }
+                let s3 = tau_v * d3;
+                let mut r10: usize = k;
+                while r10 < m {
+                    let vr = f64x4::splat(vk[r10]);
+                    let base = r10 * 16;
+                    let w3 = hh_sub_step_f64x4(load4(rm, base + 12), s3, vr);
+                    store4(rm, base + 12, w3);
+                    r10 += 1;
+                }
+            }
+        }
+
+        let sign = if pivot_f < 0.0 { mn(-1.0) } else { mn(1.0) };
+        let kn = k * 16;
+        factor[kn + k] = to_f64(sign * mn(pivot_f));
+        let mut c: usize = k + 1;
+        while c < 16 {
+            factor[kn + c] = to_f64(sign * mn(rm[kn + c]));
+            c += 1;
+        }
+        k += 1;
+    }
+}
+
+/// In-place row-major padded `m x 8` (6 active cols) AVX2 `f64x4` Householder QR -> `6 x 6` lower factor.
+#[inline(never)]
+pub fn lower_factor_rm6_opt(rm: &mut [f64], m: usize, factor: &mut [f64])
+    requires {
+        (1 ≤ m) × (m ≤ 64)
+        × (m * 8 ≤ length rm.old)
+        × (36 ≤ length factor.old)
+    }
+    ensures len {
+        (length rm.new ≡ length rm.old)
+        × (length factor.new ≡ length factor.old)
+    }
+    ensures lower_tri {
+        (r : ℕ) → (col : ℕ) → r < col → col < 6
+            → get_elem? factor.new (col * 6 + r) ≡ Some specs.zero_f64
+    }
+{
+    let mut zi: usize = 0;
+    while zi < 36 {
+        factor[zi] = 0.0;
+        zi += 1;
+    }
+
+    let kmax = if m < 6 { m } else { 6 };
+    let mut vk: [f64; 64] = [0.0; 64];
+    let mut k: usize = 0;
+    while k < kmax {
+        let c0 = mn(rm[k * 8 + k]);
+        let mut tail_sq = mn(0.0);
+        let mut r1: usize = k + 1;
+        while r1 < m {
+            let v = rm[r1 * 8 + k];
+            vk[r1] = v;
+            let vn = mn(v);
+            tail_sq = tail_sq + vn * vn;
+            r1 += 1;
+        }
+        let pivot_f: f64;
+        if to_f64(tail_sq) <= TOL_QR {
+            pivot_f = to_f64(c0);
+        } else {
+            let mut beta = (c0 * c0 + tail_sq).sqrt();
+            if to_f64(c0) >= 0.0 {
+                beta = -beta;
+            }
+            let denom = c0 - beta;
+            let denom_v = f64x4::splat(to_f64(denom));
+            let mut r2: usize = k + 1;
+            while r2 + 4 <= m {
+                let vv = load4(&vk, r2);
+                store4(&mut vk, r2, vv / denom_v);
+                r2 += 4;
+            }
+            let mut r2t: usize = r2;
+            while r2t < m {
+                vk[r2t] = to_f64(mn(vk[r2t]) / denom);
+                r2t += 1;
+            }
+            let tau_f = to_f64((beta - c0) / beta);
+            let tau_v = f64x4::splat(tau_f);
+            pivot_f = to_f64(beta);
+            vk[k] = 1.0;
+
+            if k < 4 {
+                let mut d0 = f64x4::splat(0.0);
+                let mut d1 = f64x4::splat(0.0);
+                let mut r3: usize = k;
+                while r3 < m {
+                    let vr = f64x4::splat(vk[r3]);
+                    let base = r3 * 8;
+                    d0 = hh_dot_step_f64x4(d0, vr, load4(rm, base));
+                    d1 = hh_dot_step_f64x4(d1, vr, load4(rm, base + 4));
+                    r3 += 1;
+                }
+                let s0 = tau_v * d0;
+                let s1 = tau_v * d1;
+                let mut r4: usize = k;
+                while r4 < m {
+                    let vr = f64x4::splat(vk[r4]);
+                    let base = r4 * 8;
+                    let w0 = hh_sub_step_f64x4(load4(rm, base), s0, vr);
+                    let w1 = hh_sub_step_f64x4(load4(rm, base + 4), s1, vr);
+                    store4(rm, base, w0);
+                    store4(rm, base + 4, w1);
+                    r4 += 1;
+                }
+            } else {
+                let mut d1 = f64x4::splat(0.0);
+                let mut r5: usize = k;
+                while r5 < m {
+                    let vr = f64x4::splat(vk[r5]);
+                    let base = r5 * 8;
+                    d1 = hh_dot_step_f64x4(d1, vr, load4(rm, base + 4));
+                    r5 += 1;
+                }
+                let s1 = tau_v * d1;
+                let mut r6: usize = k;
+                while r6 < m {
+                    let vr = f64x4::splat(vk[r6]);
+                    let base = r6 * 8;
+                    let w1 = hh_sub_step_f64x4(load4(rm, base + 4), s1, vr);
+                    store4(rm, base + 4, w1);
+                    r6 += 1;
+                }
+            }
+        }
+
+        let sign = if pivot_f < 0.0 { mn(-1.0) } else { mn(1.0) };
+        let kn = k * 6;
+        let k8 = k * 8;
+        factor[kn + k] = to_f64(sign * mn(pivot_f));
+        let mut c: usize = k + 1;
+        while c < 6 {
+            factor[kn + c] = to_f64(sign * mn(rm[k8 + c]));
+            c += 1;
+        }
+        k += 1;
+    }
+}
+
+/// Top-level optimized `lower_factor_opt` dispatching `n=12`, `n=16`, `n=6` to AVX2 `f64x4`
+/// panel QR kernels and any other `n <= 16` to `sfwa_ukf_base::lower_factor_base`.
+#[inline(never)]
+pub fn lower_factor_opt(a: &[f64], m: usize, n: usize, factor: &mut [f64])
+    requires {
+        (1 ≤ m) × (m ≤ 64)
+        × (1 ≤ n) × (n ≤ 16)
+        × (m * n ≤ length a.now)
+        × (n * n ≤ length factor.old)
+    }
+    ensures len { length factor.new ≡ length factor.old }
+    ensures lower_tri {
+        (r : ℕ) → (col : ℕ) → r < col → col < n
+            → get_elem? factor.new (col * n + r) ≡ Some specs.zero_f64
+    }
+{
+    if n == 12 {
+        let mut rm: [f64; 768] = [0.0; 768];
+        let mut c1: usize = 0;
+        while c1 < 12 {
+            let cm = c1 * m;
+            let mut r1: usize = 0;
+            while r1 < m {
+                rm[r1 * 12 + c1] = a[cm + r1];
+                r1 += 1;
+            }
+            c1 += 1;
+        }
+        lower_factor_rm12_opt(&mut rm, m, factor);
+    } else if n == 16 {
+        let mut rm: [f64; 1024] = [0.0; 1024];
+        let mut c2: usize = 0;
+        while c2 < 16 {
+            let cm = c2 * m;
+            let mut r2: usize = 0;
+            while r2 < m {
+                rm[r2 * 16 + c2] = a[cm + r2];
+                r2 += 1;
+            }
+            c2 += 1;
+        }
+        lower_factor_rm16_opt(&mut rm, m, factor);
+    } else if n == 6 {
+        let mut rm: [f64; 512] = [0.0; 512];
+        let mut c3: usize = 0;
+        while c3 < 6 {
+            let cm = c3 * m;
+            let mut r3: usize = 0;
+            while r3 < m {
+                rm[r3 * 8 + c3] = a[cm + r3];
+                r3 += 1;
+            }
+            c3 += 1;
+        }
+        lower_factor_rm6_opt(&mut rm, m, factor);
+    } else {
+        sfwa_ukf_base::lower_factor_base(a, m, n, factor);
+    }
+}
+
+// ============================================================================
+// AVX2 f64x4 Cholesky rank-k update & downdate (0 ULP exact, lazy head norm)
+// ============================================================================
+
+#[inline(never)]
+pub fn rank_update_lower_opt(
+    factor: &mut [f64],
+    n: usize,
+    vectors: &[f64],
+    kcols: usize,
+    weight: f64,
+) -> isize
+    requires {
+        (1 ≤ n) × (n ≤ 16)
+        × (1 ≤ kcols) × (kcols ≤ 16)
+        × (n * n ≤ length factor.old)
+        × (n * kcols ≤ length vectors.now)
+    }
+    ensures { length factor.new ≡ length factor.old }
+{
+    if weight == 0.0 {
+        return -1;
+    }
+    let sw_f = to_f64(mn(weight.abs()).sqrt());
+    let sw_v = f64x4::splat(sw_f);
+    let nk = n * kcols;
+    let mut work: [f64; 256] = [0.0; 256];
+    let mut wi: usize = 0;
+    while wi + 4 <= nk {
+        let vv = load4(vectors, wi);
+        store4(&mut work, wi, sw_v * vv);
+        wi += 4;
+    }
+    let mut wit: usize = wi;
+    while wit < nk {
+        work[wit] = to_f64(mn(sw_f) * mn(vectors[wit]));
+        wit += 1;
+    }
+
+    if weight > 0.0 {
+        let mut k1: usize = 0;
+        while k1 < n {
+            let kn = k1 * n;
+            let mut i1: usize = 0;
+            while i1 < kcols {
+                let in_off = i1 * n;
+                let diagonal = factor[kn + k1];
+                let entry = work[in_off + k1];
+                let magnitude = diagonal.hypot(entry);
+                if magnitude != 0.0 {
+                    let inv = mn(1.0) / mn(magnitude);
+                    let cosine = mn(diagonal) * inv;
+                    let sine = mn(entry) * inv;
+                    let c_v = f64x4::splat(to_f64(cosine));
+                    let s_v = f64x4::splat(to_f64(sine));
+                    factor[kn + k1] = magnitude;
+                    let mut j1: usize = k1 + 1;
+                    while j1 + 4 <= n {
+                        let fv = load4(factor, kn + j1);
+                        let wv = load4(&work, in_off + j1);
+                        let (nfv, nwv) = givens_step_f64x4(c_v, s_v, fv, wv);
+                        store4(factor, kn + j1, nfv);
+                        store4(&mut work, in_off + j1, nwv);
+                        j1 += 4;
+                    }
+                    let mut j1t: usize = j1;
+                    while j1t < n {
+                        let old_f = mn(factor[kn + j1t]);
+                        let old_w = mn(work[in_off + j1t]);
+                        factor[kn + j1t] = to_f64(cosine * old_f + sine * old_w);
+                        work[in_off + j1t] = to_f64(cosine * old_w - sine * old_f);
+                        j1t += 1;
+                    }
+                }
+                i1 += 1;
+            }
+            k1 += 1;
+        }
+    } else {
+        let mut k2: usize = 0;
+        while k2 < n {
+            let kn = k2 * n;
+            let mut i2: usize = 0;
+            while i2 < kcols {
+                let in_off = i2 * n;
+                let diagonal = factor[kn + k2];
+                let entry = work[in_off + k2];
+                let reducible = diagonal.abs() > entry.abs();
+                if entry == 0.0 {
+                    if diagonal < 0.0 {
+                        let mut j2: usize = k2;
+                        while j2 < n {
+                            factor[kn + j2] = to_f64(-mn(factor[kn + j2]));
+                            j2 += 1;
+                        }
+                    }
+                } else if !reducible {
+                    // Lazy head-row norm computation: only executed on non-reducible pivots.
+                    let mut row_head_sq = mn(0.0);
+                    let mut hc: usize = 0;
+                    while hc < k2 {
+                        let v = mn(factor[hc * n + k2]);
+                        row_head_sq = row_head_sq + v * v;
+                        hc += 1;
+                    }
+                    let tol_bound = to_f64(mn(TOL_RANK) * row_head_sq.sqrt());
+                    if entry.abs() <= tol_bound {
+                        if diagonal < 0.0 {
+                            let mut j3: usize = k2;
+                            while j3 < n {
+                                factor[kn + j3] = to_f64(-mn(factor[kn + j3]));
+                                j3 += 1;
+                            }
+                        }
+                    } else {
+                        return k2 as isize;
+                    }
+                } else {
+                    let sine = mn(entry) / mn(diagonal);
+                    let magnitude = ((mn(1.0) - sine) * (mn(1.0) + sine)).sqrt();
+                    if !(to_f64(magnitude) > 0.0) {
+                        return k2 as isize;
+                    }
+                    let cosine_f = to_f64(magnitude).copysign(diagonal);
+                    let cosine = mn(cosine_f);
+                    let inv_cosine = mn(1.0) / cosine;
+                    let c_v = f64x4::splat(cosine_f);
+                    let ic_v = f64x4::splat(to_f64(inv_cosine));
+                    let s_v = f64x4::splat(to_f64(sine));
+                    factor[kn + k2] = to_f64(mn(diagonal) * cosine);
+                    let mut j4: usize = k2 + 1;
+                    while j4 + 4 <= n {
+                        let fv = load4(factor, kn + j4);
+                        let wv = load4(&work, in_off + j4);
+                        let (nfv, nwv) = hyp_step_f64x4(c_v, ic_v, s_v, fv, wv);
+                        store4(factor, kn + j4, nfv);
+                        store4(&mut work, in_off + j4, nwv);
+                        j4 += 4;
+                    }
+                    let mut j4t: usize = j4;
+                    while j4t < n {
+                        let old_w = mn(work[in_off + j4t]);
+                        let nf = (mn(factor[kn + j4t]) - sine * old_w) * inv_cosine;
+                        factor[kn + j4t] = to_f64(nf);
+                        work[in_off + j4t] = to_f64(cosine * old_w - sine * nf);
+                        j4t += 1;
+                    }
+                }
+                i2 += 1;
+            }
+            k2 += 1;
+        }
+    }
+    -1
+}
+
+// ============================================================================
+// Exact 4x4 linear RK4 transition operator + AVX2 f64x4 12-state SR-UKF step
+// ============================================================================
+
+#[inline(always)]
+fn rk4_axis4_col(dt: f64, p0: f64, v0: f64, a0: f64, b0: f64) -> [f64; 4] {
+    let dt_n = mn(dt);
+    let h2 = mn(0.5) * dt_n;
+    let h6 = dt_n / mn(6.0);
+    let c_a = mn(-0.15);
+    let c_v = mn(-0.02);
+    let c_b = mn(0.05);
+    let c_db = mn(-0.01);
+
+    let p = mn(p0);
+    let v = mn(v0);
+    let a = mn(a0);
+    let b = mn(b0);
+
+    // Stage 1
+    let k1p = v;
+    let k1v = a;
+    let k1a = c_a * a + c_v * v + c_b * b;
+    let k1b = c_db * b;
+
+    // Stage 2
+    let v1 = v + h2 * k1v;
+    let a1 = a + h2 * k1a;
+    let b1 = b + h2 * k1b;
+    let k2p = v1;
+    let k2v = a1;
+    let k2a = c_a * a1 + c_v * v1 + c_b * b1;
+    let k2b = c_db * b1;
+
+    // Stage 3
+    let v2 = v + h2 * k2v;
+    let a2 = a + h2 * k2a;
+    let b2 = b + h2 * k2b;
+    let k3p = v2;
+    let k3v = a2;
+    let k3a = c_a * a2 + c_v * v2 + c_b * b2;
+    let k3b = c_db * b2;
+
+    // Stage 4
+    let v3 = v + dt_n * k3v;
+    let a3 = a + dt_n * k3a;
+    let b3 = b + dt_n * k3b;
+    let k4p = v3;
+    let k4v = a3;
+    let k4a = c_a * a3 + c_v * v3 + c_b * b3;
+    let k4b = c_db * b3;
+
+    let two = mn(2.0);
+    [
+        to_f64(p + h6 * (k1p + two * k2p + two * k3p + k4p)),
+        to_f64(v + h6 * (k1v + two * k2v + two * k3v + k4v)),
+        to_f64(a + h6 * (k1a + two * k2a + two * k3a + k4a)),
+        to_f64(b + h6 * (k1b + two * k2b + two * k3b + k4b)),
+    ]
+}
+
+/// Vectorized 4-sigma-point measurement model evaluation (`vsqrtpd` across 4 sigma points).
+#[inline(always)]
+fn meas_model6_x4(
+    s0: f64x4,
+    s1: f64x4,
+    s2: f64x4,
+    s3: f64x4,
+    s4: f64x4,
+    s5: f64x4,
+    s9: f64x4,
+    s10: f64x4,
+    s11: f64x4,
+) -> (f64x4, f64x4, f64x4, f64x4, f64x4, f64x4) {
+    let one = f64x4::splat(1.0);
+    let r = (((s0 * s0) + (s1 * s1)) + (s2 * s2) + one).sqrt();
+    let m0 = r + s9;
+    let m1 = (s1 / r) + f64x4::splat(0.1) * s10;
+    let m2 = s2 + s11;
+    let q = f64x4::splat(0.25);
+    let m3 = s3 + q * s9;
+    let m4 = s4 + q * s10;
+    let m5 = s5 + q * s11;
+    (m0, m1, m2, m3, m4, m5)
+}
+
+/// Fast zero-allocation AVX2 `f64x4` forward-substitution whitening for `12 x 6` (`cross` col-major).
+fn whiten_12x6_opt(cross: &mut [f64], innovation: &mut [f64], innovation_root: &[f64]) -> u32
+    requires {
+        (72 ≤ length cross.old)
+        × (6 ≤ length innovation.old)
+        × (36 ≤ length innovation_root.now)
+    }
+    ensures {
+        (length cross.new ≡ length cross.old)
+        × (length innovation.new ≡ length innovation.old)
+    }
+{
+    let mut f1: usize = 0;
+    while f1 < 36 {
+        if !innovation_root[f1].is_finite() {
+            return 0;
+        }
+        f1 += 1;
+    }
+    let mut f2: usize = 0;
+    while f2 < 72 {
+        if !cross[f2].is_finite() {
+            return 0;
+        }
+        f2 += 1;
+    }
+    let mut f3: usize = 0;
+    while f3 < 6 {
+        if !innovation[f3].is_finite() {
+            return 0;
+        }
+        f3 += 1;
+    }
+
+    // Check reorder condition; fall back to full base whitening only if reordering is required.
+    let mut rk: usize = 0;
+    while rk < 5 {
+        let diag_abs = innovation_root[rk * 6 + rk].abs();
+        let mut head_max: f64 = 0.0;
+        let mut rj: usize = 0;
+        while rj < rk {
+            let v = innovation_root[rj * 6 + rk].abs();
+            if v > head_max {
+                head_max = v;
+            }
+            rj += 1;
+        }
+        let mut tail_max: f64 = 0.0;
+        let mut ri: usize = rk + 1;
+        while ri < 6 {
+            let v = innovation_root[rk * 6 + ri].abs();
+            if v > tail_max {
+                tail_max = v;
+            }
+            ri += 1;
+        }
+        if diag_abs > to_f64(mn(TOL_WHITEN) * mn(head_max))
+            && to_f64(mn(16.0) * mn(diag_abs)) < tail_max
+        {
+            return sfwa_ukf_base::whiten_base(cross, 12, innovation, 6, innovation_root);
+        }
+        rk += 1;
+    }
+
+    let mut k: usize = 0;
+    while k < 6 {
+        let mut head_sq = mn(0.0);
+        let mut hj: usize = 0;
+        while hj < k {
+            let v = mn(innovation_root[hj * 6 + k]);
+            head_sq = head_sq + v * v;
+            hj += 1;
+        }
+        let diag = innovation_root[k * 6 + k];
+        if diag.abs() > to_f64(mn(TOL_WHITEN) * head_sq.sqrt()) {
+            let d_v = f64x4::splat(diag);
+            let kn = k * 12;
+            let ck0 = load4(cross, kn) / d_v;
+            let ck1 = load4(cross, kn + 4) / d_v;
+            let ck2 = load4(cross, kn + 8) / d_v;
+            store4(cross, kn, ck0);
+            store4(cross, kn + 4, ck1);
+            store4(cross, kn + 8, ck2);
+            let ik = to_f64(mn(innovation[k]) / mn(diag));
+            innovation[k] = ik;
+
+            let mut i1: usize = k + 1;
+            while i1 < 6 {
+                let r_ik = innovation_root[k * 6 + i1];
+                let r_v = f64x4::splat(r_ik);
+                let i1n = i1 * 12;
+                let u0 = hh_sub_step_f64x4(load4(cross, i1n), r_v, ck0);
+                let u1 = hh_sub_step_f64x4(load4(cross, i1n + 4), r_v, ck1);
+                let u2 = hh_sub_step_f64x4(load4(cross, i1n + 8), r_v, ck2);
+                store4(cross, i1n, u0);
+                store4(cross, i1n + 4, u1);
+                store4(cross, i1n + 8, u2);
+                innovation[i1] = to_f64(mn(innovation[i1]) - mn(ik) * mn(r_ik));
+                i1 += 1;
+            }
+        } else {
+            return sfwa_ukf_base::whiten_base(cross, 12, innovation, 6, innovation_root);
+        }
+        k += 1;
+    }
+
+    let mut f4: usize = 0;
+    while f4 < 72 {
+        if !cross[f4].is_finite() {
+            return 0;
+        }
+        f4 += 1;
+    }
+    let mut f5: usize = 0;
+    while f5 < 6 {
+        if !innovation[f5].is_finite() {
+            return 0;
+        }
+        f5 += 1;
+    }
+    1
+}
+
+/// Vectorized 4-sigma-point measurement evaluation across all 25 sigma points.
+#[inline(always)]
+fn eval_meas_sigma_opt(
+    pred_state: &[f64; 12],
+    pred_root: &[f64; 144],
+    sigma_scale: f64,
+    z0: &mut [f64; 6],
+    zp_arr: &mut [f64; 72],
+    zm_arr: &mut [f64; 72],
+    sum_m: &mut [f64; 6],
+) {
+    let ss_v = f64x4::splat(sigma_scale);
+    let ps0 = mn(pred_state[0]);
+    let ps1 = mn(pred_state[1]);
+    let ps2 = mn(pred_state[2]);
+    let r0 = (ps0 * ps0 + ps1 * ps1 + ps2 * ps2 + mn(1.0)).sqrt();
+    z0[0] = to_f64(r0 + mn(pred_state[9]));
+    z0[1] = to_f64(ps1 / r0 + mn(0.1) * mn(pred_state[10]));
+    z0[2] = to_f64(ps2 + mn(pred_state[11]));
+    z0[3] = to_f64(mn(pred_state[3]) + mn(0.25) * mn(pred_state[9]));
+    z0[4] = to_f64(mn(pred_state[4]) + mn(0.25) * mn(pred_state[10]));
+    z0[5] = to_f64(mn(pred_state[5]) + mn(0.25) * mn(pred_state[11]));
+
+    let ps0_v = f64x4::splat(pred_state[0]);
+    let ps1_v = f64x4::splat(pred_state[1]);
+    let ps2_v = f64x4::splat(pred_state[2]);
+    let ps3_v = f64x4::splat(pred_state[3]);
+    let ps4_v = f64x4::splat(pred_state[4]);
+    let ps5_v = f64x4::splat(pred_state[5]);
+    let ps9_v = f64x4::splat(pred_state[9]);
+    let ps10_v = f64x4::splat(pred_state[10]);
+    let ps11_v = f64x4::splat(pred_state[11]);
+
+    let mut sm0 = mn(0.0);
+    let mut sm1 = mn(0.0);
+    let mut sm2 = mn(0.0);
+    let mut sm3 = mn(0.0);
+    let mut sm4 = mn(0.0);
+    let mut sm5 = mn(0.0);
+
+    let mut blk: usize = 0;
+    while blk < 3 {
+        let c0 = blk * 4;
+        let o0 = c0 * 12;
+        let o1 = (c0 + 1) * 12;
+        let o2 = (c0 + 2) * 12;
+        let o3 = (c0 + 3) * 12;
+        let d0 = f64x4::from_array([pred_root[o0], pred_root[o1], pred_root[o2], pred_root[o3]]) * ss_v;
+        let d1 = f64x4::from_array([pred_root[o0 + 1], pred_root[o1 + 1], pred_root[o2 + 1], pred_root[o3 + 1]]) * ss_v;
+        let d2 = f64x4::from_array([pred_root[o0 + 2], pred_root[o1 + 2], pred_root[o2 + 2], pred_root[o3 + 2]]) * ss_v;
+        let d3 = f64x4::from_array([pred_root[o0 + 3], pred_root[o1 + 3], pred_root[o2 + 3], pred_root[o3 + 3]]) * ss_v;
+        let d4 = f64x4::from_array([pred_root[o0 + 4], pred_root[o1 + 4], pred_root[o2 + 4], pred_root[o3 + 4]]) * ss_v;
+        let d5 = f64x4::from_array([pred_root[o0 + 5], pred_root[o1 + 5], pred_root[o2 + 5], pred_root[o3 + 5]]) * ss_v;
+        let d9 = f64x4::from_array([pred_root[o0 + 9], pred_root[o1 + 9], pred_root[o2 + 9], pred_root[o3 + 9]]) * ss_v;
+        let d10 = f64x4::from_array([pred_root[o0 + 10], pred_root[o1 + 10], pred_root[o2 + 10], pred_root[o3 + 10]]) * ss_v;
+        let d11 = f64x4::from_array([pred_root[o0 + 11], pred_root[o1 + 11], pred_root[o2 + 11], pred_root[o3 + 11]]) * ss_v;
+
+        let (p0, p1, p2, p3, p4, p5) = meas_model6_x4(
+            ps0_v + d0, ps1_v + d1, ps2_v + d2, ps3_v + d3, ps4_v + d4, ps5_v + d5,
+            ps9_v + d9, ps10_v + d10, ps11_v + d11,
+        );
+        let (m0, m1, m2, m3, m4, m5) = meas_model6_x4(
+            ps0_v - d0, ps1_v - d1, ps2_v - d2, ps3_v - d3, ps4_v - d4, ps5_v - d5,
+            ps9_v - d9, ps10_v - d10, ps11_v - d11,
+        );
+
+        let pa0 = p0.to_array();
+        let pa1 = p1.to_array();
+        let pa2 = p2.to_array();
+        let pa3 = p3.to_array();
+        let pa4 = p4.to_array();
+        let pa5 = p5.to_array();
+        let ma0 = m0.to_array();
+        let ma1 = m1.to_array();
+        let ma2 = m2.to_array();
+        let ma3 = m3.to_array();
+        let ma4 = m4.to_array();
+        let ma5 = m5.to_array();
+
+        let sp0 = (p0 + m0).to_array();
+        let sp1 = (p1 + m1).to_array();
+        let sp2 = (p2 + m2).to_array();
+        let sp3 = (p3 + m3).to_array();
+        let sp4 = (p4 + m4).to_array();
+        let sp5 = (p5 + m5).to_array();
+        sm0 = sm0 + (mn(sp0[0]) + mn(sp0[1])) + (mn(sp0[2]) + mn(sp0[3]));
+        sm1 = sm1 + (mn(sp1[0]) + mn(sp1[1])) + (mn(sp1[2]) + mn(sp1[3]));
+        sm2 = sm2 + (mn(sp2[0]) + mn(sp2[1])) + (mn(sp2[2]) + mn(sp2[3]));
+        sm3 = sm3 + (mn(sp3[0]) + mn(sp3[1])) + (mn(sp3[2]) + mn(sp3[3]));
+        sm4 = sm4 + (mn(sp4[0]) + mn(sp4[1])) + (mn(sp4[2]) + mn(sp4[3]));
+        sm5 = sm5 + (mn(sp5[0]) + mn(sp5[1])) + (mn(sp5[2]) + mn(sp5[3]));
+
+        let mut lane: usize = 0;
+        while lane < 4 {
+            let zoff = (c0 + lane) * 6;
+            zp_arr[zoff] = pa0[lane];
+            zp_arr[zoff + 1] = pa1[lane];
+            zp_arr[zoff + 2] = pa2[lane];
+            zp_arr[zoff + 3] = pa3[lane];
+            zp_arr[zoff + 4] = pa4[lane];
+            zp_arr[zoff + 5] = pa5[lane];
+            zm_arr[zoff] = ma0[lane];
+            zm_arr[zoff + 1] = ma1[lane];
+            zm_arr[zoff + 2] = ma2[lane];
+            zm_arr[zoff + 3] = ma3[lane];
+            zm_arr[zoff + 4] = ma4[lane];
+            zm_arr[zoff + 5] = ma5[lane];
+            lane += 1;
+        }
+        blk += 1;
+    }
+    sum_m[0] = to_f64(sm0);
+    sum_m[1] = to_f64(sm1);
+    sum_m[2] = to_f64(sm2);
+    sum_m[3] = to_f64(sm3);
+    sum_m[4] = to_f64(sm4);
+    sum_m[5] = to_f64(sm5);
+}
+
+/// Fast right-looking AVX2 `f64x4` 12x12 lower-triangular Cholesky factorization (`L * L^T = A`).
+/// Returns `1` on SPD success, or `0` if any pivot is `<= 1e-24` (caller falls back to Householder QR).
+#[inline(never)]
+fn chol12_lower_opt(a: &[f64; 144], l: &mut [f64; 144]) -> u32 {
+    let mut w: [f64; 144] = [0.0; 144];
+    let mut ci: usize = 0;
+    while ci + 4 <= 144 {
+        store4(&mut w, ci, load4(a, ci));
+        store4(l, ci, f64x4::splat(0.0));
+        ci += 4;
+    }
+
+    let mut k: usize = 0;
+    while k < 12 {
+        let kn = k * 12;
+        let diag = w[kn + k];
+        if !(diag > 1e-24) {
+            return 0;
+        }
+        let ld_n = mn(diag).sqrt();
+        let ld = to_f64(ld_n);
+        let inv_ld_n = mn(1.0) / ld_n;
+        let inv_ld_v = f64x4::splat(to_f64(inv_ld_n));
+        l[kn + k] = ld;
+
+        if k < 4 {
+            let mut r1: usize = k + 1;
+            while r1 < 4 {
+                l[kn + r1] = to_f64(mn(w[kn + r1]) * inv_ld_n);
+                r1 += 1;
+            }
+            let lk1 = load4(&w, kn + 4) * inv_ld_v;
+            let lk2 = load4(&w, kn + 8) * inv_ld_v;
+            store4(l, kn + 4, lk1);
+            store4(l, kn + 8, lk2);
+            let lk0 = load4(l, kn);
+            let mut j1: usize = k + 1;
+            while j1 < 12 {
+                let ljk = f64x4::splat(l[kn + j1]);
+                let jn = j1 * 12;
+                if j1 < 4 {
+                    let u0 = hh_sub_step_f64x4(load4(&w, jn), ljk, lk0);
+                    store4(&mut w, jn, u0);
+                }
+                if j1 < 8 {
+                    let u1 = hh_sub_step_f64x4(load4(&w, jn + 4), ljk, lk1);
+                    store4(&mut w, jn + 4, u1);
+                }
+                let u2 = hh_sub_step_f64x4(load4(&w, jn + 8), ljk, lk2);
+                store4(&mut w, jn + 8, u2);
+                j1 += 1;
+            }
+        } else if k < 8 {
+            let mut r2: usize = k + 1;
+            while r2 < 8 {
+                l[kn + r2] = to_f64(mn(w[kn + r2]) * inv_ld_n);
+                r2 += 1;
+            }
+            let lk2 = load4(&w, kn + 8) * inv_ld_v;
+            store4(l, kn + 8, lk2);
+            let lk1 = load4(l, kn + 4);
+            let mut j2: usize = k + 1;
+            while j2 < 12 {
+                let ljk = f64x4::splat(l[kn + j2]);
+                let jn = j2 * 12;
+                if j2 < 8 {
+                    let u1 = hh_sub_step_f64x4(load4(&w, jn + 4), ljk, lk1);
+                    store4(&mut w, jn + 4, u1);
+                }
+                let u2 = hh_sub_step_f64x4(load4(&w, jn + 8), ljk, lk2);
+                store4(&mut w, jn + 8, u2);
+                j2 += 1;
+            }
+        } else {
+            let mut r3: usize = k + 1;
+            while r3 < 12 {
+                l[kn + r3] = to_f64(mn(w[kn + r3]) * inv_ld_n);
+                r3 += 1;
+            }
+            let lk2 = load4(l, kn + 8);
+            let mut j3: usize = k + 1;
+            while j3 < 12 {
+                let ljk = f64x4::splat(l[kn + j3]);
+                let jn = j3 * 12;
+                let u2 = hh_sub_step_f64x4(load4(&w, jn + 8), ljk, lk2);
+                store4(&mut w, jn + 8, u2);
+                j3 += 1;
+            }
+        }
+        k += 1;
+    }
+    1
+}
+
+/// Fast 6x6 lower-triangular Cholesky factorization (`L * L^T = A`).
+/// Returns `1` on SPD success, or `0` if any pivot is `<= 1e-24`.
+#[inline(always)]
+fn chol6_lower_opt(a: &[f64; 36], l: &mut [f64; 36]) -> u32 {
+    let mut w: [f64; 36] = [0.0; 36];
+    let mut ci: usize = 0;
+    while ci < 36 {
+        w[ci] = a[ci];
+        l[ci] = 0.0;
+        ci += 1;
+    }
+    let mut k: usize = 0;
+    while k < 6 {
+        let kn = k * 6;
+        let diag = w[kn + k];
+        if !(diag > 1e-24) {
+            return 0;
+        }
+        let ld_n = mn(diag).sqrt();
+        let inv_ld_n = mn(1.0) / ld_n;
+        l[kn + k] = to_f64(ld_n);
+        let mut r: usize = k + 1;
+        while r < 6 {
+            l[kn + r] = to_f64(mn(w[kn + r]) * inv_ld_n);
+            r += 1;
+        }
+        let mut j: usize = k + 1;
+        while j < 6 {
+            let ljk = mn(l[kn + j]);
+            let jn = j * 6;
+            let mut r2: usize = j;
+            while r2 < 6 {
+                w[jn + r2] = to_f64(mn(w[jn + r2]) - ljk * mn(l[kn + r2]));
+                r2 += 1;
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+    1
+}
+
+/// Accumulate lower-triangular `dst += src * src^T` for `12 x cols` col-major `src` (`f64x4`).
+#[inline(always)]
+fn syrk12_add_opt(dst: &mut [f64; 144], src: &[f64], cols: usize)
+    requires { (cols ≤ 12) × (cols * 12 ≤ length src.now) }
+{
+    let mut k: usize = 0;
+    while k < cols {
+        let off = k * 12;
+        let v0 = load4(src, off);
+        let v1 = load4(src, off + 4);
+        let v2 = load4(src, off + 8);
+        let mut j: usize = 0;
+        while j < 12 {
+            let vj_s = src[off + j];
+            if vj_s != 0.0 {
+                let vj = f64x4::splat(vj_s);
+                let jn = j * 12;
+                if j < 4 {
+                    let u0 = hh_dot_step_f64x4(load4(dst, jn), vj, v0);
+                    store4(dst, jn, u0);
+                }
+                if j < 8 {
+                    let u1 = hh_dot_step_f64x4(load4(dst, jn + 4), vj, v1);
+                    store4(dst, jn + 4, u1);
+                }
+                let u2 = hh_dot_step_f64x4(load4(dst, jn + 8), vj, v2);
+                store4(dst, jn + 8, u2);
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+}
+
+/// Subtract lower-triangular `dst -= src * src^T` for `12 x 6` col-major `src` (`f64x4`).
+#[inline(always)]
+fn syrk12_sub6_opt(dst: &mut [f64; 144], src: &[f64; 72]) {
+    let mut k: usize = 0;
+    while k < 6 {
+        let off = k * 12;
+        let v0 = load4(src, off);
+        let v1 = load4(src, off + 4);
+        let v2 = load4(src, off + 8);
+        let mut j: usize = 0;
+        while j < 12 {
+            let vj = f64x4::splat(src[off + j]);
+            let jn = j * 12;
+            if j < 4 {
+                let u0 = hh_sub_step_f64x4(load4(dst, jn), vj, v0);
+                store4(dst, jn, u0);
+            }
+            if j < 8 {
+                let u1 = hh_sub_step_f64x4(load4(dst, jn + 4), vj, v1);
+                store4(dst, jn + 4, u1);
+            }
+            let u2 = hh_sub_step_f64x4(load4(dst, jn + 8), vj, v2);
+            store4(dst, jn + 8, u2);
+            j += 1;
+        }
+        k += 1;
+    }
+}
+
+/// QR/hyperbolic fallback for `ukf12_step_opt` when covariance is near-singular.
+#[inline(never)]
+fn ukf12_step_qr_fallback_opt(
+    dt: f64,
+    z: &[f64],
+    state: &mut [f64],
+    root_cov: &mut [f64],
+    proc_noise_root: &[f64],
+    meas_noise_root: &[f64],
+) -> u32
+    requires {
+        (6 ≤ length z.now)
+        × (12 ≤ length state.old)
+        × (144 ≤ length root_cov.old)
+        × (144 ≤ length proc_noise_root.now)
+        × (36 ≤ length meas_noise_root.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length root_cov.new ≡ length root_cov.old)
+    }
+{
+    sfwa_ukf_base::ukf12_step_base(dt, z, state, root_cov, proc_noise_root, meas_noise_root)
+}
+
+/// Roofline-optimized AVX2 `f64x4` 12-state / 6-measurement Square-Root UKF step.
+/// Uses exact linear RK4 transition operator `Phi(dt)`, AVX2 `f64x4` SYRK + Cholesky (`chol12` /
+/// `chol6`) for SPD covariances with automatic Householder-QR/hyperbolic fallback on near-singular
+/// pivots, 4-sigma-point `meas_model6_x4`, antisymmetric `f64x4` cross-correlation, and `f64x4`
+/// whitening.
+#[inline(never)]
+pub fn ukf12_step_opt(
+    dt: f64,
+    z: &[f64],
+    state: &mut [f64],
+    root_cov: &mut [f64],
+    proc_noise_root: &[f64],
+    meas_noise_root: &[f64],
+) -> u32
+    requires {
+        (6 ≤ length z.now)
+        × (12 ≤ length state.old)
+        × (144 ≤ length root_cov.old)
+        × (144 ≤ length proc_noise_root.now)
+        × (36 ≤ length meas_noise_root.now)
+    }
+    ensures {
+        (length state.new ≡ length state.old)
+        × (length root_cov.new ≡ length root_cov.old)
+    }
+{
+    // 1. Exact 4x4 RK4 transition operator Phi(dt) shared across all 3 decoupled axes.
+    let col_v = rk4_axis4_col(dt, 0.0, 1.0, 0.0, 0.0);
+    let col_a = rk4_axis4_col(dt, 0.0, 0.0, 1.0, 0.0);
+    let col_b = rk4_axis4_col(dt, 0.0, 0.0, 0.0, 1.0);
+    let phi_pv = f64x4::splat(col_v[0]);
+    let phi_vv = f64x4::splat(col_v[1]);
+    let phi_av = f64x4::splat(col_v[2]);
+    let phi_pa = f64x4::splat(col_a[0]);
+    let phi_va = f64x4::splat(col_a[1]);
+    let phi_aa = f64x4::splat(col_a[2]);
+    let phi_pb = f64x4::splat(col_b[0]);
+    let phi_vb = f64x4::splat(col_b[1]);
+    let phi_ab = f64x4::splat(col_b[2]);
+    let phi_bb = f64x4::splat(col_b[3]);
+
+    // 2. A priori state: pred_state = Phi(dt) * state (exact by ukf_symmetric_mean_invariance_q).
+    let mut pred_state: [f64; 12] = [0.0; 12];
+    let sp = f64x4::from_array([state[0], state[1], state[2], 0.0]);
+    let sv = f64x4::from_array([state[3], state[4], state[5], 0.0]);
+    let sa = f64x4::from_array([state[6], state[7], state[8], 0.0]);
+    let sb = f64x4::from_array([state[9], state[10], state[11], 0.0]);
+    let np = (sp + phi_pv * sv + phi_pa * sa + phi_pb * sb).to_array();
+    let nv = (phi_vv * sv + phi_va * sa + phi_vb * sb).to_array();
+    let na = (phi_av * sv + phi_aa * sa + phi_ab * sb).to_array();
+    let nb = (phi_bb * sb).to_array();
+    pred_state[0] = np[0];
+    pred_state[1] = np[1];
+    pred_state[2] = np[2];
+    pred_state[3] = nv[0];
+    pred_state[4] = nv[1];
+    pred_state[5] = nv[2];
+    pred_state[6] = na[0];
+    pred_state[7] = na[1];
+    pred_state[8] = na[2];
+    pred_state[9] = nb[0];
+    pred_state[10] = nb[1];
+    pred_state[11] = nb[2];
+
+    // 3. Propagate 12 columns of root_cov: F = Phi(dt) * root_cov, then P_pred = F*F^T + Q_r*Q_r^T.
+    let mut f_cols: [f64; 144] = [0.0; 144];
+    let mut c1: usize = 0;
+    while c1 < 12 {
+        let off = c1 * 12;
+        let cp = f64x4::from_array([root_cov[off], root_cov[off + 1], root_cov[off + 2], 0.0]);
+        let cv = f64x4::from_array([root_cov[off + 3], root_cov[off + 4], root_cov[off + 5], 0.0]);
+        let ca = f64x4::from_array([root_cov[off + 6], root_cov[off + 7], root_cov[off + 8], 0.0]);
+        let cb = f64x4::from_array([root_cov[off + 9], root_cov[off + 10], root_cov[off + 11], 0.0]);
+        let rp = (cp + phi_pv * cv + phi_pa * ca + phi_pb * cb).to_array();
+        let rv = (phi_vv * cv + phi_va * ca + phi_vb * cb).to_array();
+        let ra = (phi_av * cv + phi_aa * ca + phi_ab * cb).to_array();
+        let rb = (phi_bb * cb).to_array();
+        f_cols[off] = rp[0];
+        f_cols[off + 1] = rp[1];
+        f_cols[off + 2] = rp[2];
+        f_cols[off + 3] = rv[0];
+        f_cols[off + 4] = rv[1];
+        f_cols[off + 5] = rv[2];
+        f_cols[off + 6] = ra[0];
+        f_cols[off + 7] = ra[1];
+        f_cols[off + 8] = ra[2];
+        f_cols[off + 9] = rb[0];
+        f_cols[off + 10] = rb[1];
+        f_cols[off + 11] = rb[2];
+        c1 += 1;
+    }
+
+    let mut p_pred: [f64; 144] = [0.0; 144];
+    syrk12_add_opt(&mut p_pred, &f_cols, 12);
+    syrk12_add_opt(&mut p_pred, proc_noise_root, 12);
+
+    let mut pred_root: [f64; 144] = [0.0; 144];
+    if chol12_lower_opt(&p_pred, &mut pred_root) == 0 {
+        return ukf12_step_qr_fallback_opt(dt, z, state, root_cov, proc_noise_root, meas_noise_root);
+    }
+
+    // 4. Measurement sigma points evaluated 4 at a time via AVX2 f64x4 `eval_meas_sigma_opt`.
+    let sigma_scale = to_f64(mn(SCALED_DIM).sqrt());
+    let mut z0: [f64; 6] = [0.0; 6];
+    let mut zp_arr: [f64; 72] = [0.0; 72];
+    let mut zm_arr: [f64; 72] = [0.0; 72];
+    let mut sum_m: [f64; 6] = [0.0; 6];
+    eval_meas_sigma_opt(
+        &pred_state,
+        &pred_root,
+        sigma_scale,
+        &mut z0,
+        &mut zp_arr,
+        &mut zm_arr,
+        &mut sum_m,
+    );
+
+    let mut z_pred: [f64; 6] = [0.0; 6];
+    let mut innovation: [f64; 6] = [0.0; 6];
+    let mut rm_i: usize = 0;
+    while rm_i < 6 {
+        let zp = to_f64(mn(SIGMA_WM0) * mn(z0[rm_i]) + mn(SIGMA_WMI) * mn(sum_m[rm_i]));
+        z_pred[rm_i] = zp;
+        innovation[rm_i] = to_f64(mn(z[rm_i]) - mn(zp));
+        rm_i += 1;
+    }
+
+    // 5. Innovation covariance S = WC0*dz0*dz0^T + WCI*sum(dzp*dzp^T + dzm*dzm^T) + R_r*R_r^T, then chol6.
+    let mut s_cov: [f64; 36] = [0.0; 36];
+    let mut dz0: [f64; 6] = [0.0; 6];
+    let mut mi0: usize = 0;
+    while mi0 < 6 {
+        dz0[mi0] = to_f64(mn(z0[mi0]) - mn(z_pred[mi0]));
+        mi0 += 1;
+    }
+    let mut sj0: usize = 0;
+    while sj0 < 6 {
+        let v_j = mn(SIGMA_WC0) * mn(dz0[sj0]);
+        let mut sr0: usize = sj0;
+        while sr0 < 6 {
+            s_cov[sj0 * 6 + sr0] = to_f64(v_j * mn(dz0[sr0]));
+            sr0 += 1;
+        }
+        sj0 += 1;
+    }
+    let mut c2: usize = 0;
+    while c2 < 12 {
+        let zoff = c2 * 6;
+        let mut dzp: [f64; 6] = [0.0; 6];
+        let mut dzm: [f64; 6] = [0.0; 6];
+        let mut mi1: usize = 0;
+        while mi1 < 6 {
+            let zp_val = mn(z_pred[mi1]);
+            dzp[mi1] = to_f64(mn(zp_arr[zoff + mi1]) - zp_val);
+            dzm[mi1] = to_f64(mn(zm_arr[zoff + mi1]) - zp_val);
+            mi1 += 1;
+        }
+        let mut sj1: usize = 0;
+        while sj1 < 6 {
+            let pj = mn(SIGMA_WCI) * mn(dzp[sj1]);
+            let mj = mn(SIGMA_WCI) * mn(dzm[sj1]);
+            let mut sr1: usize = sj1;
+            while sr1 < 6 {
+                s_cov[sj1 * 6 + sr1] = to_f64(
+                    mn(s_cov[sj1 * 6 + sr1]) + pj * mn(dzp[sr1]) + mj * mn(dzm[sr1]),
+                );
+                sr1 += 1;
+            }
+            sj1 += 1;
+        }
+        c2 += 1;
+    }
+    let mut mni: usize = 0;
+    while mni < 6 {
+        let src = mni * 6;
+        let mut sj2: usize = 0;
+        while sj2 < 6 {
+            let qj_s = meas_noise_root[src + sj2];
+            if qj_s != 0.0 {
+                let qj = mn(qj_s);
+                let mut sr2: usize = sj2;
+                while sr2 < 6 {
+                    s_cov[sj2 * 6 + sr2] =
+                        to_f64(mn(s_cov[sj2 * 6 + sr2]) + qj * mn(meas_noise_root[src + sr2]));
+                    sr2 += 1;
+                }
+            }
+            sj2 += 1;
+        }
+        mni += 1;
+    }
+
+    let mut inn_root: [f64; 36] = [0.0; 36];
+    if chol6_lower_opt(&s_cov, &mut inn_root) == 0 {
+        return ukf12_step_qr_fallback_opt(dt, z, state, root_cov, proc_noise_root, meas_noise_root);
+    }
+
+    // 6. Antisymmetric AVX2 f64x4 cross-correlation (proved by ukf_antisymmetric_cross_cov_q).
+    let wci_scale = f64x4::splat(to_f64(mn(SIGMA_WCI) * mn(sigma_scale)));
+    let mut cross: [f64; 72] = [0.0; 72];
+    let mut c3: usize = 0;
+    while c3 < 12 {
+        let poff = c3 * 12;
+        let zoff = c3 * 6;
+        let pr0 = load4(&pred_root, poff) * wci_scale;
+        let pr1 = load4(&pred_root, poff + 4) * wci_scale;
+        let pr2 = load4(&pred_root, poff + 8) * wci_scale;
+        let mut mc: usize = 0;
+        while mc < 6 {
+            let dz = f64x4::splat(to_f64(mn(zp_arr[zoff + mc]) - mn(zm_arr[zoff + mc])));
+            let coff = mc * 12;
+            if c3 < 4 {
+                let n0 = hh_dot_step_f64x4(load4(&cross, coff), pr0, dz);
+                store4(&mut cross, coff, n0);
+            }
+            if c3 < 8 {
+                let n1 = hh_dot_step_f64x4(load4(&cross, coff + 4), pr1, dz);
+                store4(&mut cross, coff + 4, n1);
+            }
+            let n2 = hh_dot_step_f64x4(load4(&cross, coff + 8), pr2, dz);
+            store4(&mut cross, coff + 8, n2);
+            mc += 1;
+        }
+        c3 += 1;
+    }
+
+    // 7. Whitening, vectorized state update, and AVX2 SYRK + Cholesky posterior root.
+    if whiten_12x6_opt(&mut cross, &mut innovation, &inn_root) == 0 {
+        return 0;
+    }
+
+    let mut st0 = load4(&pred_state, 0);
+    let mut st1 = load4(&pred_state, 4);
+    let mut st2 = load4(&pred_state, 8);
+    let mut cu: usize = 0;
+    while cu < 6 {
+        let inv = f64x4::splat(innovation[cu]);
+        let coff = cu * 12;
+        st0 = hh_dot_step_f64x4(st0, load4(&cross, coff), inv);
+        st1 = hh_dot_step_f64x4(st1, load4(&cross, coff + 4), inv);
+        st2 = hh_dot_step_f64x4(st2, load4(&cross, coff + 8), inv);
+        cu += 1;
+    }
+    let mut next_state: [f64; 12] = [0.0; 12];
+    store4(&mut next_state, 0, st0);
+    store4(&mut next_state, 4, st1);
+    store4(&mut next_state, 8, st2);
+
+    // P_post = P_pred - cross * cross^T, then chol12(P_post); fallback to hyperbolic downdate if needed.
+    syrk12_sub6_opt(&mut p_pred, &cross);
+    let mut post_root: [f64; 144] = [0.0; 144];
+    if chol12_lower_opt(&p_pred, &mut post_root) == 0 {
+        let rc = rank_update_lower_opt(&mut pred_root, 12, &cross, 6, -1.0);
+        if rc >= 0 {
+            return 0;
+        }
+        let mut fc: usize = 0;
+        while fc + 4 <= 144 {
+            store4(&mut post_root, fc, load4(&pred_root, fc));
+            fc += 4;
+        }
+    }
+
+    let mut fn_i: usize = 0;
+    while fn_i < 12 {
+        if !next_state[fn_i].is_finite() {
+            return 0;
+        }
+        fn_i += 1;
+    }
+    store4(state, 0, st0);
+    store4(state, 4, st1);
+    store4(state, 8, st2);
+    let mut wc: usize = 0;
+    while wc + 4 <= 144 {
+        store4(root_cov, wc, load4(&post_root, wc));
+        wc += 4;
+    }
+    1
+}
+
+#[test]
+fn test_sfwa_ukf_opt()
+    panics_only_if { ⊤ }
+{
+    let acc = f64x4::splat(1.0);
+    let v = f64x4::from_array([1.0, 2.0, 3.0, 4.0]);
+    let w = f64x4::splat(2.0);
+    let d = hh_dot_step_f64x4(acc, v, w).to_array();
+    assert_eq!(d[0], 3.0);
+    assert_eq!(d[3], 9.0);
+    let s = hh_sub_step_f64x4(w, f64x4::splat(0.5), v).to_array();
+    assert_eq!(s[0], 1.5);
+    assert_eq!(s[3], 0.0);
+}

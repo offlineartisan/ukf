@@ -1,0 +1,43 @@
+-- Algebraic rational specifications for SFWA Square-Root UKF (`sfwa_ukf`).
+
+from Rattle.core.specs.Numbers.F64 use zero
+from RattleIeee.Float use Float
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+abbrev pub zero_f64 : Float
+zero_f64 = zero
+
+-- Givens rotation components: (c * x + s * y, c * y - s * x).
+abbrev pub givens_x_q : ℚ → ℚ → ℚ → ℚ → ℚ
+givens_x_q c s x y = c *ℚ x +ℚ s *ℚ y
+
+abbrev pub givens_y_q : ℚ → ℚ → ℚ → ℚ → ℚ
+givens_y_q c s x y = c *ℚ y -ℚ s *ℚ x
+
+-- Hyperbolic Cholesky downdate numerators (scaled by cosine c):
+-- nf_num = f - s * w, nw_num = w - s * f.
+abbrev pub hyp_nf_num_q : ℚ → ℚ → ℚ → ℚ
+hyp_nf_num_q s f w = f -ℚ s *ℚ w
+
+abbrev pub hyp_nw_num_q : ℚ → ℚ → ℚ → ℚ
+hyp_nw_num_q s f w = w -ℚ s *ℚ f
+
+-- 2D Householder reflection H(v; tau) x = x - tau * (v . x) * v.
+abbrev pub hh_dot2_q : ℚ → ℚ → ℚ → ℚ → ℚ
+hh_dot2_q v0 v1 x0 x1 = v0 *ℚ x0 +ℚ v1 *ℚ x1
+
+abbrev pub hh_apply0_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+hh_apply0_q tau v0 v1 x0 x1 = x0 -ℚ tau *ℚ hh_dot2_q v0 v1 x0 x1 *ℚ v0
+
+abbrev pub hh_apply1_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+hh_apply1_q tau v0 v1 x0 x1 = x1 -ℚ tau *ℚ hh_dot2_q v0 v1 x0 x1 *ℚ v1
+
+-- UKF symmetric pair weighted mean & covariance & cross-covariance terms.
+abbrev pub ukf_pair_mean_q : ℚ → ℚ → ℚ → ℚ → ℚ
+ukf_pair_mean_q wm0 wmi fx fd = wm0 *ℚ fx +ℚ wmi *ℚ ((fx +ℚ fd) +ℚ (fx -ℚ fd))
+
+abbrev pub ukf_pair_cov_q : ℚ → ℚ → ℚ → ℚ
+ukf_pair_cov_q wci dr dc = wci *ℚ (dr *ℚ dc +ℚ (𝟘 -ℚ dr) *ℚ (𝟘 -ℚ dc))
+
+abbrev pub ukf_pair_cross_q : ℚ → ℚ → ℚ → ℚ → ℚ
+ukf_pair_cross_q wci wr zp zm = wci *ℚ wr *ℚ zp +ℚ wci *ℚ (𝟘 -ℚ wr) *ℚ zm
